@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 
 _LOG = logging.getLogger(__name__)
@@ -82,7 +83,11 @@ def sanitize(raw):
                 clean[key] = val
         elif key in _BOUNDS:
             lo, hi = _BOUNDS[key]
-            if isinstance(val, (int, float)) and not isinstance(val, bool):
+            if (
+                isinstance(val, (int, float))
+                and not isinstance(val, bool)
+                and math.isfinite(val)
+            ):
                 v = int(val) if isinstance(default, int) else float(val)
                 if lo <= v <= hi:
                     clean[key] = v
