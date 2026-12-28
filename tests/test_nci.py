@@ -290,3 +290,57 @@ def test_write_cube_rdg_and_sign_lambda2_rho(tmp_path):
 
     with pytest.raises(ValueError):
         nci.write_cube(str(tmp_path / "bad.cube"), wfn, grid, field="unknown")
+
+
+def test_numerical_regression_points_and_full_grid():
+    """Pinned point-wise and full-3D-grid regression values across four molecules."""
+    cases = [
+        (
+            "water_dimer.wfn",
+            [[0.0, 0.0, 0.0], [1.5, 0.2, 0.0]],
+            [0.0232900136, 0.3781014003],
+            [0.5350578276, 0.5651653420],
+            [-0.0232900136, -0.3781014003],
+        ),
+        (
+            "benzene.wfn",
+            [[0.0, 0.0, 0.0], [0.0, 0.0, 1.5]],
+            [0.0197884722, 0.0098728406],
+            [0.0, 0.6372335699],
+            [0.0197884722, 0.0098728406],
+        ),
+        (
+            "cubane.wfn",
+            [[0.0, 0.0, 0.0], [1.5, 1.5, 0.0]],
+            [0.0293997937, 0.2391818004],
+            [0.0, 0.0374209674],
+            [0.0293997937, -0.2391818004],
+        ),
+        (
+            "gaussian_hi_lanl2dz.wfx",
+            [[0.0, 0.0, 2.0], [1.5, 0.0, 0.0]],
+            [1.1605573552, 0.0218148230],
+            [0.6062562005, 1.1391154375],
+            [-1.1605573552, -0.0218148230],
+        ),
+    ]
+    for fname, pts, exp_rho, exp_rdg, exp_sl2 in cases:
+        wfn = load(fname)
+        rho, rdg, sl2 = nci.evaluate_points(wfn, np.asarray(pts, dtype=float))
+        assert np.allclose(rho, exp_rho, rtol=1e-7, atol=1e-9), fname
+        assert np.allclose(rdg, exp_rdg, rtol=1e-7, atol=1e-9), fname
+        assert np.allclose(sl2, exp_sl2, rtol=1e-7, atol=1e-9), fname
+
+    # Full 3D grid regression on water dimer
+    wfn = load("water_dimer.wfn")
+    grid = nci.compute_grid(wfn, spacing=0.35, margin=1.5)
+    assert grid is not None
+    assert grid.shape == (30, 16, 18)
+    dv = grid.spacing**3
+    assert float(grid.rho.sum() * dv) == pytest.approx(19.15996253, rel=1e-6)
+    assert float(grid.sign_lambda2_rho.sum() * dv) == pytest.approx(
+        -16.75038270, rel=1e-6
+    )
+    assert float(grid.rdg.min()) == pytest.approx(0.16818726, rel=1e-6)
+    hb_mask = (grid.rdg < 0.5) & (grid.rho < 0.05) & (grid.sign_lambda2_rho < -0.01)
+    assert int(np.sum(hb_mask)) == 12
