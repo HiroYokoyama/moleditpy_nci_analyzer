@@ -90,7 +90,31 @@ class ScatterWindow(QDialog):
     def _on_range_changed(self):
         x0, x1 = self.x_min.value(), self.x_max.value()
         if x0 >= x1:
-            return
+            step = 0.001
+            if self.sender() is self.x_max:
+                new_min = round(x1 - step, 3)
+                if new_min < self.x_min.minimum():
+                    new_min = self.x_min.minimum()
+                    x1 = round(new_min + step, 3)
+                    self.x_max.blockSignals(True)
+                    self.x_max.setValue(x1)
+                    self.x_max.blockSignals(False)
+                x0 = new_min
+                self.x_min.blockSignals(True)
+                self.x_min.setValue(x0)
+                self.x_min.blockSignals(False)
+            else:
+                new_max = round(x0 + step, 3)
+                if new_max > self.x_max.maximum():
+                    new_max = self.x_max.maximum()
+                    x0 = round(new_max - step, 3)
+                    self.x_min.blockSignals(True)
+                    self.x_min.setValue(x0)
+                    self.x_min.blockSignals(False)
+                x1 = new_max
+                self.x_max.blockSignals(True)
+                self.x_max.setValue(x1)
+                self.x_max.blockSignals(False)
         patch = {
             "scatter_x_min": x0,
             "scatter_x_max": x1,
@@ -170,7 +194,7 @@ class ScatterWindow(QDialog):
             return
         try:
             self.figure.savefig(path, dpi=self.options["scatter_dpi"])
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             QMessageBox.critical(self, "NCI Analyzer", f"Could not save image:\n{exc}")
 
     def export_csv(self):

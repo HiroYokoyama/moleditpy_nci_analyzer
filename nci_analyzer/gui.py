@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMessageBox,
     QProgressBar,
@@ -36,15 +37,42 @@ _HOST_MARKS = {
     "move_selected_atoms_highlight",
 }
 _SAME_ATOM = 0.01  # Angstrom
+_SURFACE_KEYS = frozenset(
+    {
+        "show_surface",
+        "isovalue",
+        "rho_cutoff",
+        "color_min",
+        "color_max",
+        "colormap",
+        "opacity",
+        "smooth",
+    }
+)
+_SCATTER_KEYS = frozenset(
+    {
+        "isovalue",
+        "color_min",
+        "color_max",
+        "colormap",
+        "scatter_x_min",
+        "scatter_x_max",
+        "scatter_y_max",
+        "scatter_dpi",
+    }
+)
 
 
 def discard(window):
     """Shut down a closed window before releasing it."""
-    window._stop_worker()
-    window.close_scatter()
-    window.timer.stop()
-    window.clear_overlay()
-    window.deleteLater()
+    try:
+        window._stop_worker()
+        window.close_scatter()
+        window.timer.stop()
+        window.clear_overlay()
+        window.deleteLater()
+    except RuntimeError:
+        pass
 
 
 def build_molecule(wfn):
@@ -109,7 +137,13 @@ class _GridWorker(QThread):
                 progress=lambda msg, frac: self.progressed.emit(msg, frac),
                 cancelled=self.isInterruptionRequested,
             )
-        except (RuntimeError, ValueError, OSError) as exc:
+        except (
+            RuntimeError,
+            ValueError,
+            OSError,
+            MemoryError,
+            np.linalg.LinAlgError,
+        ) as exc:
             self.failed.emit(str(exc))
             return
         if not self.isInterruptionRequested() and grid is not None:
@@ -134,7 +168,9 @@ class NciDialog(QDialog):
         self._molecule_actors = {}
         self._tracked_host = False
         self._worker = None
+        self._abandoned_workers = []
         self._scatter = None
+        self._cache_dir = nci.CACHE_DIR
         self.opening = False
 
         self.timer = QTimer(self)
@@ -275,6 +311,11 @@ class NciDialog(QDialog):
         self.scatter_button.setEnabled(False)
         self.scatter_button.clicked.connect(self.open_scatter)
         bottom.addWidget(self.scatter_button)
+        self.cube_button = QPushButton("Export Cube...")
+        self.cube_button.setAutoDefault(False)
+        self.cube_button.setEnabled(False)
+        self.cube_button.clicked.connect(self.export_cube)
+        bottom.addWidget(self.cube_button)
         bottom.addStretch(1)
         layout.addLayout(bottom)
 
@@ -284,15 +325,46 @@ class NciDialog(QDialog):
 
     def _on_color_range(self):
         cmin, cmax = self.cmin_spin.value(), self.cmax_spin.value()
-        if cmin < cmax:
-            self.change_settings({"color_min": cmin, "color_max": cmax})
+        if cmin >= cmax:
+            step = 0.001
+            if self.sender() is self.cmax_spin:
+                new_min = round(cmax - step, 3)
+                if new_min < self.cmin_spin.minimum():
+                    new_min = self.cmin_spin.minimum()
+                    cmax = round(new_min + step, 3)
+                    self.cmax_spin.blockSignals(True)
+                    self.cmax_spin.setValue(cmax)
+                    self.cmax_spin.blockSignals(False)
+                cmin = new_min
+                self.cmin_spin.blockSignals(True)
+                self.cmin_spin.setValue(cmin)
+                self.cmin_spin.blockSignals(False)
+            else:
+                new_max = round(cmin + step, 3)
+                if new_max > self.cmax_spin.maximum():
+                    new_max = self.cmax_spin.maximum()
+                    cmin = round(new_max - step, 3)
+                    self.cmin_spin.blockSignals(True)
+                    self.cmin_spin.setValue(cmin)
+                    self.cmin_spin.blockSignals(False)
+                cmax = new_max
+                self.cmax_spin.blockSignals(True)
+                self.cmax_spin.setValue(cmax)
+                self.cmax_spin.blockSignals(False)
+        self.change_settings({"color_min": cmin, "color_max": cmax})
 
     def change_settings(self, patch):
         self.settings = settings.sanitize({**self.settings, **patch})
         settings.save_settings(self.settings)
         if self.grid is not None:
-            self.draw()
-            if self._scatter is not None and self._scatter.isVisible():
+            if _SURFACE_KEYS.intersection(patch):
+                self.draw()
+            if (
+                self._scatter is not None
+                and self._scatter.isVisible()
+                and self.sender() is not self._scatter
+                and _SCATTER_KEYS.intersection(patch)
+            ):
                 self._scatter.set_data(self.grid, self.settings, self.path)
 
     def choose_file(self):
@@ -343,6 +415,7 @@ class NciDialog(QDialog):
         self.grid = None
         self.calc_button.setEnabled(True)
         self.scatter_button.setEnabled(False)
+        self.cube_button.setEnabled(False)
         self.file_label.setText(
             f"{os.path.basename(path)} ({len(wfn.symbols)} atoms, "
             f"{wfn.electrons:g} electrons)"
@@ -371,10 +444,20 @@ class NciDialog(QDialog):
         plotter = self.context.plotter
         if plotter is None:
             return {}
+        scalar_bars = getattr(plotter, "scalar_bars", None)
+        own_bar = None
+        if scalar_bars is not None:
+            try:
+                if "sign_lambda2_rho" in scalar_bars:
+                    own_bar = scalar_bars["sign_lambda2_rho"]
+            except (TypeError, KeyError):
+                own_bar = None
         return {
             name: actor
             for name, actor in plotter.actors.items()
-            if name != _OVERLAY and name not in _HOST_MARKS
+            if name != _OVERLAY
+            and name not in _HOST_MARKS
+            and (own_bar is None or actor is not own_bar)
         }
 
     def note_molecule_actors(self):
@@ -407,8 +490,14 @@ class NciDialog(QDialog):
             self.close_scatter()
             self.wfn = None
             self.grid = None
+            self._molecule = None
+            self._molecule_actors = {}
+            self._tracked_host = False
             self.calc_button.setEnabled(False)
             self.scatter_button.setEnabled(False)
+            self.cube_button.setEnabled(False)
+            self.file_label.setText("No file opened.")
+            self.file_label.setToolTip("")
             self.timer.stop()
             self.status.setText("Another molecule is shown; NCI results cleared.")
             return
@@ -427,6 +516,13 @@ class NciDialog(QDialog):
         )
         settings.save_settings(self.settings)
 
+        cached = nci.load_cached_grid(
+            self.path, spacing, margin, cache_dir=self._cache_dir
+        )
+        if cached is not None:
+            self._apply_grid(cached, cached=True)
+            return
+
         self.open_button.setEnabled(False)
         self.calc_button.setEnabled(False)
         self.cancel_button.setEnabled(True)
@@ -442,16 +538,30 @@ class NciDialog(QDialog):
         self._worker = worker
         worker.start()
 
-    def _on_progress(self, text, frac):
-        self.status.setText(text)
-        self.progress.setValue(round(100 * max(0.0, min(1.0, frac))))
+    def _is_active_worker(self):
+        sender = self.sender()
+        return self._worker is not None and (sender is None or sender is self._worker)
 
-    def _on_finished(self, grid):
+    def _disconnect_worker(self, worker):
+        for sig, slot in (
+            (worker.progressed, self._on_progress),
+            (worker.finished_grid, self._on_finished),
+            (worker.failed, self._on_failed),
+            (worker.finished, self._on_worker_done),
+        ):
+            try:
+                sig.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
+
+    def _apply_grid(self, grid, cached=False):
         self.grid = grid
         self.scatter_button.setEnabled(True)
+        self.cube_button.setEnabled(True)
         nx, ny, nz = grid.shape
+        tag = " (cached)" if cached else ""
         self.status.setText(
-            f"Done: {nx} × {ny} × {nz} grid ({grid.n_points:,} points, "
+            f"Done{tag}: {nx} × {ny} × {nz} grid ({grid.n_points:,} points, "
             f"spacing {grid.spacing:.2f} bohr)."
         )
         self.draw()
@@ -459,12 +569,38 @@ class NciDialog(QDialog):
         if self._scatter is not None and self._scatter.isVisible():
             self._scatter.set_data(self.grid, self.settings, self.path)
 
+    def _on_progress(self, text, frac):
+        if not self._is_active_worker():
+            return
+        self.status.setText(text)
+        self.progress.setValue(round(100 * max(0.0, min(1.0, frac))))
+
+    def _on_finished(self, grid):
+        if not self._is_active_worker():
+            return
+        worker = self._worker
+        nci.save_cached_grid(
+            self.path,
+            worker.spacing,
+            worker.margin,
+            grid,
+            cache_dir=self._cache_dir,
+        )
+        self._apply_grid(grid, cached=False)
+
     def _on_failed(self, message):
+        if not self._is_active_worker():
+            return
         self.status.setText(f"Calculation failed: {message}")
         QMessageBox.critical(self, "NCI Analyzer", f"Calculation failed:\n{message}")
 
     def _on_worker_done(self):
+        if not self._is_active_worker():
+            return
+        worker = self._worker
         self._worker = None
+        self._disconnect_worker(worker)
+        worker.deleteLater()
         self.progress.setVisible(False)
         self.open_button.setEnabled(True)
         self.calc_button.setEnabled(self.wfn is not None)
@@ -473,9 +609,22 @@ class NciDialog(QDialog):
     def _stop_worker(self):
         worker = self._worker
         if worker is not None:
-            worker.requestInterruption()
-            worker.wait(5000)
             self._worker = None
+            self._disconnect_worker(worker)
+            worker.requestInterruption()
+            if worker.wait(5000):
+                worker.deleteLater()
+            else:
+                worker.setParent(None)
+                self._abandoned_workers.append(worker)
+                worker.finished.connect(
+                    lambda w=worker: (
+                        self._abandoned_workers.remove(w)
+                        if w in self._abandoned_workers
+                        else None,
+                        w.deleteLater(),
+                    )
+                )
             self.progress.setVisible(False)
             self.open_button.setEnabled(True)
             self.calc_button.setEnabled(self.wfn is not None)
@@ -526,8 +675,44 @@ class NciDialog(QDialog):
         self._scatter.raise_()
         self._scatter.activateWindow()
 
+    def export_cube(self):
+        if self.grid is None or self.wfn is None:
+            return
+        choices = ["RDG (rdg)", "sign(λ₂)ρ (sign_lambda2_rho)"]
+        choice, ok = QInputDialog.getItem(
+            self,
+            "Export Gaussian Cube",
+            "Select scalar field to export:",
+            choices,
+            0,
+            False,
+        )
+        if not ok:
+            return
+        field = "sign_lambda2_rho" if "sign_lambda2_rho" in choice else "rdg"
+        stem = os.path.splitext(os.path.basename(self.path))[0] if self.path else "nci"
+        default_dir = os.path.dirname(self.path) if self.path else ""
+        default_path = os.path.join(default_dir, f"{stem}_{field}.cube")
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Gaussian Cube",
+            default_path,
+            "Gaussian Cube Files (*.cube *.cub);;All Files (*)",
+        )
+        if not path:
+            return
+        try:
+            nci.write_cube(path, self.wfn, self.grid, field=field)
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(
+                self, "NCI Analyzer", f"Could not export cube file:\n{exc}"
+            )
+            return
+        self.status.setText(f"Exported {field} cube to {os.path.basename(path)}.")
+
     def close_scatter(self):
         if self._scatter is not None:
+            self._scatter.grid = None
             self._scatter.close()
 
     def state_for_project(self):
@@ -555,16 +740,44 @@ class NciDialog(QDialog):
         self._stop_worker()
         if isinstance(options, dict):
             self.settings = settings.sanitize({**self.settings, **options})
-            self.spacing_spin.setValue(self.settings["grid_spacing"])
-            self.margin_spin.setValue(self.settings["grid_margin"])
-            self.iso_spin.setValue(self.settings["isovalue"])
-            self.cutoff_spin.setValue(self.settings["rho_cutoff"])
-            self.cmin_spin.setValue(self.settings["color_min"])
-            self.cmax_spin.setValue(self.settings["color_max"])
-            self.opacity_spin.setValue(self.settings["opacity"])
-            self.smooth_check.setChecked(self.settings["smooth"])
+            widgets = (
+                self.spacing_spin,
+                self.margin_spin,
+                self.iso_spin,
+                self.cutoff_spin,
+                self.cmin_spin,
+                self.cmax_spin,
+                self.cmap_choice,
+                self.opacity_spin,
+                self.smooth_check,
+            )
+            for widget in widgets:
+                widget.blockSignals(True)
+            try:
+                self.spacing_spin.setValue(self.settings["grid_spacing"])
+                self.margin_spin.setValue(self.settings["grid_margin"])
+                self.iso_spin.setValue(self.settings["isovalue"])
+                self.cutoff_spin.setValue(self.settings["rho_cutoff"])
+                self.cmin_spin.setValue(self.settings["color_min"])
+                self.cmax_spin.setValue(self.settings["color_max"])
+                self.cmap_choice.setCurrentIndex(
+                    max(0, self.cmap_choice.findData(self.settings["colormap"]))
+                )
+                self.opacity_spin.setValue(self.settings["opacity"])
+                self.smooth_check.setChecked(self.settings["smooth"])
+            finally:
+                for widget in widgets:
+                    widget.blockSignals(False)
         expected = self.context.current_molecule
-        self.load_file(path, expected=expected)
+        if self.load_file(path, expected=expected):
+            cached = nci.load_cached_grid(
+                self.path,
+                self.settings["grid_spacing"],
+                self.settings["grid_margin"],
+                cache_dir=self._cache_dir,
+            )
+            if cached is not None:
+                self._apply_grid(cached, cached=True)
 
     def closeEvent(self, event):
         self._stop_worker()
