@@ -200,6 +200,17 @@ def test_compute_grid_rejects_oversized_grid():
         nci.compute_grid(wfn, spacing=0.05, margin=10.0)
 
 
+def test_grid_cap_allows_large_systems_but_bounds_memory(monkeypatch):
+    # A ~50 bohr system at spacing 0.2 / margin 3 needs ~22M points and
+    # must stay computable; retained memory is 24 bytes/point (3 float64).
+    assert nci.MAX_GRID_POINTS >= 22_000_000
+    assert nci.MAX_GRID_POINTS * 24 < 1_000_000_000
+    wfn = load("h2o_631gd.wfn")
+    monkeypatch.setattr(nci, "MAX_GRID_POINTS", 1000)
+    with pytest.raises(ValueError, match=r"increase the spacing.*limit 1,000"):
+        nci.compute_grid(wfn, spacing=0.2, margin=1.0)
+
+
 def test_validate_wavefunction_rejects_unphysical_values():
     from nci_analyzer.wavefunction import Wavefunction, WfnError
 
@@ -215,6 +226,32 @@ def test_validate_wavefunction_rejects_unphysical_values():
             nci.validate_wavefunction(wfn)
     good = load("h2o_631gd.wfn")
     assert nci.validate_wavefunction(good) is good
+
+
+def test_validate_wavefunction_rejects_unphysical_core_density():
+    import numpy as np
+
+    from nci_analyzer.wavefunction import WfnError
+
+    for exponents, coefficients in (
+        ([-1.0], [1.0]),
+        ([0.0], [1.0]),
+        ([float("nan")], [1.0]),
+        ([1.0], [float("inf")]),
+        ([1.0], [float("nan")]),
+    ):
+        wfn = load("h2o_631gd.wfn")
+        wfn.core_centers = np.array([0])
+        wfn.core_exponents = np.array(exponents)
+        wfn.core_coefficients = np.array(coefficients)
+        with pytest.raises(WfnError):
+            nci.validate_wavefunction(wfn)
+    # A negative fit coefficient is legitimate; only exponents must be > 0.
+    wfn = load("h2o_631gd.wfn")
+    wfn.core_centers = np.array([0, 0])
+    wfn.core_exponents = np.array([5.0, 1.0])
+    wfn.core_coefficients = np.array([2.0, -0.1])
+    assert nci.validate_wavefunction(wfn) is wfn
 
 def test_write_cube_rdg_and_sign_lambda2_rho(tmp_path):
     wfn = load("h2o_631gd.wfn")

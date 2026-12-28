@@ -29,8 +29,12 @@ RDG_MASK_VALUE = 100.0
 _MIN_RHO = 1e-12
 _CHUNK = 4096
 _THREADS = min(4, max(1, os.cpu_count() or 1))
-#: Upper bound on grid points (three float64 arrays; ~384 MB at the cap).
-MAX_GRID_POINTS = 16_000_000
+#: Upper bound on grid points. The grid retains three float64 arrays
+#: (rho, rdg, sign_lambda2_rho) = 24 bytes/point, so 32M points retain
+#: ~768 MB; isosurface masking/PyVista copies add roughly another
+#: 24 bytes/point transiently (~1.5 GB peak), still short of the
+#: multi-GB allocation an unchecked fine grid would request.
+MAX_GRID_POINTS = 32_000_000
 
 
 def validate_wavefunction(wfn):
@@ -45,6 +49,8 @@ def validate_wavefunction(wfn):
         ("exponents", wfn.exponents),
         ("coefficients", wfn.coefficients),
         ("occupations", wfn.occupations),
+        ("core exponents", wfn.core_exponents),
+        ("core coefficients", wfn.core_coefficients),
     ):
         if not np.isfinite(values).all():
             raise WfnError(f"The {name} of the file are not finite numbers.")
@@ -52,6 +58,8 @@ def validate_wavefunction(wfn):
         raise WfnError("The file has a Gaussian exponent that is not positive.")
     if (wfn.occupations < 0).any():
         raise WfnError("The file has a negative orbital occupation.")
+    if (wfn.core_exponents <= 0).any():
+        raise WfnError("The file has a core-density exponent that is not positive.")
     return wfn
 
 
