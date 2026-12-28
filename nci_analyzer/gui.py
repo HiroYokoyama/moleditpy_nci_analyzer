@@ -540,22 +540,25 @@ class NciDialog(QDialog):
 
         # The file may have been rewritten externally since it was loaded;
         # the in-memory wavefunction (and any grid from it) would be stale.
-        if self.path and _file_stamp(self.path) != self._file_stamp:
-            if not self.load_file(self.path):
-                # The file on disk no longer matches the loaded wavefunction,
-                # so the old grid must not stay exportable as if current.
-                self.close_scatter()
-                self.clear_overlay()
-                self.grid = None
-                self._grid_margin = None
-                self._grid_file_stamp = None
-                self.scatter_button.setEnabled(False)
-                self.cube_button.setEnabled(False)
-                self.status.setText(
-                    "The wavefunction file changed on disk and could not be "
-                    "reloaded; previous NCI results cleared."
-                )
-                return
+        if (
+            self.path
+            and _file_stamp(self.path) != self._file_stamp
+            and not self.load_file(self.path)
+        ):
+            # The file on disk no longer matches the loaded wavefunction,
+            # so the old grid must not stay exportable as if current.
+            self.close_scatter()
+            self.clear_overlay()
+            self.grid = None
+            self._grid_margin = None
+            self._grid_file_stamp = None
+            self.scatter_button.setEnabled(False)
+            self.cube_button.setEnabled(False)
+            self.status.setText(
+                "The wavefunction file changed on disk and could not be "
+                "reloaded; previous NCI results cleared."
+            )
+            return
 
         if (
             self.grid is not None
@@ -707,8 +710,8 @@ class NciDialog(QDialog):
             _LOG.exception("Could not draw NCI isosurface")
             try:
                 plotter.remove_actor(_OVERLAY, render=False)
-            except Exception:
-                pass
+            except (RuntimeError, ValueError, KeyError, AttributeError):
+                _LOG.debug("Could not remove NCI overlay actor after draw failure")
             self.status.setText(f"Could not draw isosurface: {exc}")
 
     def open_scatter(self):

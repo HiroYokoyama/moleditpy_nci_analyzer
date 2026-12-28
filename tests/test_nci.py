@@ -217,9 +217,7 @@ def test_validate_wavefunction_rejects_unphysical_values():
     cases = [
         Wavefunction(["H"], [[0, 0, 0]], [1], [0], [1], [-0.5], [[1.0]], [1.0]),
         Wavefunction(["H"], [[0, 0, 0]], [1], [0], [1], [0.5], [[1.0]], [-1.0]),
-        Wavefunction(
-            ["H"], [[0, 0, 0]], [1], [0], [1], [0.5], [[float("nan")]], [1.0]
-        ),
+        Wavefunction(["H"], [[0, 0, 0]], [1], [0], [1], [0.5], [[float("nan")]], [1.0]),
     ]
     for wfn in cases:
         with pytest.raises(WfnError):
@@ -252,6 +250,7 @@ def test_validate_wavefunction_rejects_unphysical_core_density():
     wfn.core_exponents = np.array([5.0, 1.0])
     wfn.core_coefficients = np.array([2.0, -0.1])
     assert nci.validate_wavefunction(wfn) is wfn
+
 
 def test_write_cube_rdg_and_sign_lambda2_rho(tmp_path):
     wfn = load("h2o_631gd.wfn")
