@@ -111,9 +111,10 @@ def context(qapp):
         reset()
 
 
-def test_open_calculate_scatter_and_project_roundtrip(context, qapp):
+def test_open_calculate_scatter_and_project_roundtrip(context, qapp, tmp_path):
     context.menus["Extensions/NCI Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
+    window._cache_dir = str(tmp_path / "cache")
     assert window.load_file(os.path.join(FOLDER, "water_dimer.wfn"))
     assert context.draw_calls == 1
 
@@ -147,4 +148,166 @@ def test_open_calculate_scatter_and_project_roundtrip(context, qapp):
     context.current_molecule = Chem.MolFromSmiles("C")
     window.follow_host()
     assert window.grid is None and "nci_surface" not in context.plotter.actors
+    assert not window.cube_button.isEnabled()
+    window.close()
+
+
+def test_color_and_scatter_range_invariants(context, qapp, tmp_path):
+    context.menus["Extensions/NCI Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    window._cache_dir = str(tmp_path / "cache")
+    assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
+    window.spacing_spin.setValue(0.45)
+    window.margin_spin.setValue(1.0)
+    window.start_calculation()
+    assert window._worker.wait(30000)
+    qapp.processEvents()
+
+    # Raising cmin past cmax auto-adjusts cmax so cmin < cmax holds
+    window.cmin_spin.setValue(0.050)
+    assert window.cmin_spin.value() < window.cmax_spin.value()
+    assert window.settings["color_min"] == pytest.approx(window.cmin_spin.value())
+    assert window.settings["color_max"] == pytest.approx(window.cmax_spin.value())
+
+    # Boundary: setting cmin to upper bound clamps cmin below max
+    window.cmin_spin.setValue(0.500)
+    assert window.cmin_spin.value() < window.cmax_spin.value()
+
+    # Boundary: setting cmax to lower bound clamps cmax above min
+    window.cmax_spin.setValue(-0.500)
+    assert window.cmin_spin.value() < window.cmax_spin.value()
+
+    # Scatter range invariant & no unnecessary 3D draw on scatter axis change
+    window.open_scatter()
+    draw_count = 0
+    orig_draw = window.draw
+
+    def counting_draw():
+        nonlocal draw_count
+        draw_count += 1
+        orig_draw()
+
+    window.draw = counting_draw
+    window._scatter.x_min.setValue(0.100)
+    assert window._scatter.x_min.value() < window._scatter.x_max.value()
+    assert draw_count == 0
+    window.close()
+
+
+def test_scalar_bar_actor_does_not_trigger_redraw_loop(context, qapp, tmp_path):
+    context.menus["Extensions/NCI Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    window._cache_dir = str(tmp_path / "cache")
+    assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
+
+    # Simulate PyVista adding a scalar bar actor to plotter.actors & plotter.scalar_bars
+    bar_actor = object()
+    context.plotter.scalar_bars = {"sign_lambda2_rho": bar_actor}
+    context.plotter.actors["vtkScalarBarActor(Addr=1234)"] = bar_actor
+
+    assert not window.host_has_redrawn()
+    window.close()
+
+
+def test_restore_syncs_colormap_color_range_and_loads_cache(context, qapp, tmp_path):
+    from nci_analyzer import nci
+    from nci_analyzer.wavefunction import read_wfn
+
+    wfn_path = os.path.join(FOLDER, "h2o_631gd.wfn")
+    cache_dir = str(tmp_path / "cache")
+    grid = nci.compute_grid(read_wfn(wfn_path), spacing=0.45, margin=1.0)
+    nci.save_cached_grid(wfn_path, 0.45, 1.0, grid, cache_dir=cache_dir)
+
+    context.menus["Extensions/NCI Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    window._cache_dir = cache_dir
+    window.load_file(wfn_path)
+
+    window.restore(
+        wfn_path,
+        {
+            "grid_spacing": 0.45,
+            "grid_margin": 1.0,
+            "color_min": -0.050,
+            "color_max": 0.040,
+            "colormap": "coolwarm",
+        },
+    )
+    assert window.cmin_spin.value() == pytest.approx(-0.050)
+    assert window.cmax_spin.value() == pytest.approx(0.040)
+    assert window.cmap_choice.currentData() == "coolwarm"
+    assert window.grid is not None
+    assert "(cached)" in window.status.text()
+    assert window.cube_button.isEnabled()
+    window.close()
+
+
+def test_stale_worker_signals_ignored_after_stop(context, qapp, tmp_path):
+    context.menus["Extensions/NCI Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    window._cache_dir = str(tmp_path / "cache")
+    assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
+    window.status.setText("Idle")
+
+    # Simulate stale signal arriving when no worker is active
+    window._on_progress("Stale", 0.5)
+    assert window.status.text() == "Idle"
+    window._on_finished(MagicMock())
+    assert window.grid is None
+    window.close()
+
+
+def test_cache_hit_cube_export_and_save_image_error(
+    context, qapp, tmp_path, monkeypatch
+):
+    context.menus["Extensions/NCI Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    window._cache_dir = str(tmp_path / "cache")
+    assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
+
+    window.spacing_spin.setValue(0.45)
+    window.margin_spin.setValue(1.0)
+    window.start_calculation()
+    assert window._worker is not None
+    assert window._worker.wait(30000)
+    qapp.processEvents()
+    assert "(cached)" not in window.status.text()
+
+    # Second run with identical settings hits disk cache synchronously
+    window.grid = None
+    window.start_calculation()
+    assert window._worker is None
+    assert window.grid is not None
+    assert "(cached)" in window.status.text()
+
+    # Export Gaussian .cube via GUI
+    cube_out = tmp_path / "exported_rdg.cube"
+    monkeypatch.setattr(
+        QtWidgets.QInputDialog,
+        "getItem",
+        staticmethod(lambda *args, **kwargs: ("RDG (rdg)", True)),
+    )
+    monkeypatch.setattr(
+        QtWidgets.QFileDialog,
+        "getSaveFileName",
+        staticmethod(lambda *args, **kwargs: (str(cube_out), "")),
+    )
+    window.export_cube()
+    assert cube_out.is_file() and cube_out.stat().st_size > 0
+
+    # Unsupported image format in ScatterWindow.save_image shows QMessageBox.critical
+    window.open_scatter()
+    errors = []
+    monkeypatch.setattr(
+        QtWidgets.QFileDialog,
+        "getSaveFileName",
+        staticmethod(lambda *args, **kwargs: (str(tmp_path / "bad.unknownext"), "")),
+    )
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox,
+        "critical",
+        staticmethod(lambda *args, **kwargs: errors.append(args)),
+    )
+    window._scatter.save_image()
+    assert len(errors) == 1
     window.close()
