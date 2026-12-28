@@ -366,3 +366,44 @@ def test_draw_failure_shows_status_instead_of_propagating(
     assert "out of memory" in window.status.text()
     window.grid = None
     window.close()
+
+
+def test_external_change_reload_failure_clears_stale_results(
+    context, qapp, tmp_path, monkeypatch
+):
+    import shutil
+
+    path = tmp_path / "h2o.wfn"
+    shutil.copy(os.path.join(FOLDER, "h2o_631gd.wfn"), path)
+
+    context.menus["Extensions/NCI Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file(str(path))
+    window.spacing_spin.setValue(0.45)
+    window.margin_spin.setValue(1.0)
+    window.start_calculation()
+    assert window._worker.wait(30000)
+    qapp.processEvents()
+    assert window.grid is not None
+    assert window.scatter_button.isEnabled()
+    assert window.cube_button.isEnabled()
+
+    # External rewrite corrupts the file: reload fails, and the old grid
+    # must not remain exportable as if it matched the file on disk.
+    errors = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox,
+        "critical",
+        staticmethod(lambda *args, **kwargs: errors.append(args)),
+    )
+    path.write_bytes(b"not a wavefunction\n")
+    stat = path.stat()
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    window.start_calculation()
+    assert errors
+    assert window._worker is None
+    assert window.grid is None
+    assert not window.scatter_button.isEnabled()
+    assert not window.cube_button.isEnabled()
+    assert "previous NCI results cleared" in window.status.text()
+    window.close()

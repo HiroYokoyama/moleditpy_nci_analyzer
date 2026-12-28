@@ -542,6 +542,19 @@ class NciDialog(QDialog):
         # the in-memory wavefunction (and any grid from it) would be stale.
         if self.path and _file_stamp(self.path) != self._file_stamp:
             if not self.load_file(self.path):
+                # The file on disk no longer matches the loaded wavefunction,
+                # so the old grid must not stay exportable as if current.
+                self.close_scatter()
+                self.clear_overlay()
+                self.grid = None
+                self._grid_margin = None
+                self._grid_file_stamp = None
+                self.scatter_button.setEnabled(False)
+                self.cube_button.setEnabled(False)
+                self.status.setText(
+                    "The wavefunction file changed on disk and could not be "
+                    "reloaded; previous NCI results cleared."
+                )
                 return
 
         if (
