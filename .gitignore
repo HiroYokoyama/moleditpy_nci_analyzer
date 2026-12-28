@@ -6,3 +6,5 @@ dist/
 build/
 *.egg-info/
 qtaim_analyzer/settings.json
+
+*/settings.json

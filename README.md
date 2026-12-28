@@ -7,6 +7,10 @@ reduced density gradient $\mathrm{RDG}(\mathbf{r})$ and $\mathrm{sign}(\lambda_2
 on a 3D grid, renders color-mapped RDG isosurfaces in the 3D viewer, and plots
 interactive 2D RDG vs. $\mathrm{sign}(\lambda_2)\rho$ scatter diagrams.
 
+![NCI 3D isosurface of the water dimer](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_nci_analyzer/main/img/nci_3d.png)
+
+![NCI 2D scatter plot of the water dimer](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_nci_analyzer/main/img/nci_scatter.png)
+
 ## Usage
 
 1. Generate a `.wfn` or `.wfx` file (e.g. `orca_2aim name` for ORCA, `Output=WFN`/`Output=WFX` for Gaussian).
