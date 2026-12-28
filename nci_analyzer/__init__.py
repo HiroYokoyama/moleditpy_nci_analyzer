@@ -5,7 +5,7 @@ import ntpath
 import os
 
 PLUGIN_NAME = "NCI Analyzer"
-PLUGIN_VERSION = "0.0.2"
+PLUGIN_VERSION = "0.0.3"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Non-covalent interaction (NCI / RDG) analysis of wavefunction files (.wfn, .wfx): "
@@ -30,7 +30,12 @@ def _open_window(context):
     from .gui import NciDialog, discard
 
     window = context.get_window(WINDOW_ID)
-    if window is None or not window.isVisible():
+    try:
+        visible = window is not None and window.isVisible()
+    except RuntimeError:
+        window = None
+        visible = False
+    if not visible:
         old, window = window, NciDialog(context, context.get_main_window())
         context.register_window(WINDOW_ID, window)
         if old is not None:
@@ -80,7 +85,7 @@ def initialize(context):
         found = _find_file(path, context.get_current_file())
         if found is None:
             context.show_status_message(
-                f"NCI Analyzer: {os.path.basename(path)} was not found."
+                f"NCI Analyzer: {ntpath.basename(path)} was not found."
             )
             return
         _open_window(context).restore(found, options)
