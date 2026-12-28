@@ -170,7 +170,7 @@ class NciDialog(QDialog):
         self._worker = None
         self._abandoned_workers = []
         self._scatter = None
-        self._cache_dir = nci.CACHE_DIR
+        self._grid_margin = None
         self.opening = False
 
         self.timer = QTimer(self)
@@ -395,7 +395,7 @@ class NciDialog(QDialog):
     def load_file(self, path, expected=None):
         self._stop_worker()
         try:
-            wfn = read_wfn(path)
+            wfn = nci.validate_wavefunction(read_wfn(path))
         except (OSError, WfnError) as exc:
             QMessageBox.critical(
                 self, "NCI Analyzer", f"Could not read wavefunction:\n{exc}"
@@ -413,6 +413,7 @@ class NciDialog(QDialog):
         self.wfn = wfn
         self.path = path
         self.grid = None
+        self._grid_margin = None
         self.calc_button.setEnabled(True)
         self.scatter_button.setEnabled(False)
         self.cube_button.setEnabled(False)
@@ -490,6 +491,7 @@ class NciDialog(QDialog):
             self.close_scatter()
             self.wfn = None
             self.grid = None
+            self._grid_margin = None
             self._molecule = None
             self._molecule_actors = {}
             self._tracked_host = False
@@ -516,11 +518,12 @@ class NciDialog(QDialog):
         )
         settings.save_settings(self.settings)
 
-        cached = nci.load_cached_grid(
-            self.path, spacing, margin, cache_dir=self._cache_dir
-        )
-        if cached is not None:
-            self._apply_grid(cached, cached=True)
+        if (
+            self.grid is not None
+            and spacing == self.grid.spacing
+            and margin == self._grid_margin
+        ):
+            self._apply_grid(self.grid, tag=" (in memory)", mark_modified=False)
             return
 
         self.open_button.setEnabled(False)
@@ -554,18 +557,18 @@ class NciDialog(QDialog):
             except (RuntimeError, TypeError):
                 pass
 
-    def _apply_grid(self, grid, cached=False):
+    def _apply_grid(self, grid, tag="", mark_modified=True):
         self.grid = grid
         self.scatter_button.setEnabled(True)
         self.cube_button.setEnabled(True)
         nx, ny, nz = grid.shape
-        tag = " (cached)" if cached else ""
         self.status.setText(
             f"Done{tag}: {nx} × {ny} × {nz} grid ({grid.n_points:,} points, "
             f"spacing {grid.spacing:.2f} bohr)."
         )
         self.draw()
-        self.context.mark_project_modified()
+        if mark_modified:
+            self.context.mark_project_modified()
         if self._scatter is not None and self._scatter.isVisible():
             self._scatter.set_data(self.grid, self.settings, self.path)
 
@@ -578,15 +581,8 @@ class NciDialog(QDialog):
     def _on_finished(self, grid):
         if not self._is_active_worker():
             return
-        worker = self._worker
-        nci.save_cached_grid(
-            self.path,
-            worker.spacing,
-            worker.margin,
-            grid,
-            cache_dir=self._cache_dir,
-        )
-        self._apply_grid(grid, cached=False)
+        self._grid_margin = self._worker.margin
+        self._apply_grid(grid)
 
     def _on_failed(self, message):
         if not self._is_active_worker():
@@ -769,15 +765,7 @@ class NciDialog(QDialog):
                 for widget in widgets:
                     widget.blockSignals(False)
         expected = self.context.current_molecule
-        if self.load_file(path, expected=expected):
-            cached = nci.load_cached_grid(
-                self.path,
-                self.settings["grid_spacing"],
-                self.settings["grid_margin"],
-                cache_dir=self._cache_dir,
-            )
-            if cached is not None:
-                self._apply_grid(cached, cached=True)
+        self.load_file(path, expected=expected)
 
     def closeEvent(self, event):
         self._stop_worker()
