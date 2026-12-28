@@ -23,11 +23,16 @@ with those evaluated by Multiwfn 3.8(dev), update of 8 December 2024. No code of
 is included in or distributed with this plugin, and its author has not reviewed or endorsed
 it.
 
-| Point (bohr) | Quantity | This plugin (v0.0.1) | Multiwfn | |Δ| |
-|---|---|---|---|---|
-| `(-0.5, 0.0, 0.0)` | sign(λ₂)ρ | −0.06803160 | −0.06803160 | 2.9 × 10⁻¹² |
-| `(0.2, 0.5, 0.3)` | RDG | 0.51060705 | 0.51060705 | 2.9 × 10⁻¹¹ |
-| `(0.2, 0.5, 0.3)` | sign(λ₂)ρ | −0.01934588 | −0.01934588 | 5.0 × 10⁻¹² |
+| System | Point (bohr) | Quantity | This plugin (v0.0.4) | Multiwfn | |Δ| |
+|---|---|---|---|---|---|
+| Water dimer (`water_dimer.wfn`) | `(-0.5, 0.0, 0.0)` | sign(λ₂)ρ | −0.06803160 | −0.06803160 | 2.9 × 10⁻¹² |
+| Water dimer (`water_dimer.wfn`) | `(0.2, 0.5, 0.3)` | RDG | 0.51060705 | 0.51060705 | 2.9 × 10⁻¹¹ |
+| Water dimer (`water_dimer.wfn`) | `(0.2, 0.5, 0.3)` | sign(λ₂)ρ | −0.01934588 | −0.01934588 | 5.0 × 10⁻¹² |
+| Benzene (`benzene.wfn`) | `(0.0, 0.0, 0.0)` | RDG / sign(λ₂)ρ | 0.00000000 / +0.019788 | 0.00000000 / +0.019788 | 4.0 × 10⁻¹⁷ / 3.5 × 10⁻¹² |
+| Benzene (`benzene.wfn`) | `(0.0, 0.0, 2.5)` | RDG / sign(λ₂)ρ | exact match / +0.003472 | exact match / +0.003472 | 3.2 × 10⁻¹² / 2.4 × 10⁻¹³ |
+| Cubane (`cubane.wfn`) | `(0.0, 0.0, 0.0)` | RDG / sign(λ₂)ρ | 0.00000000 / +0.029400 | 0.00000000 / +0.029400 | 1.4 × 10⁻¹⁶ / 2.4 × 10⁻¹³ |
+| Cubane (`cubane.wfn`) | `(3.5, 3.5, 3.5)` | RDG / sign(λ₂)ρ | exact match / −0.014440 | exact match / −0.014440 | 1.7 × 10⁻¹⁰ / 1.8 × 10⁻¹² |
+| HI ECP+EDF (`gaussian_hi_lanl2dz.wfx`) | `(2.0, 1.5, 0.0)` | RDG / sign(λ₂)ρ | exact match / +0.003857 | exact match / +0.003857 | 4.2 × 10⁻¹⁰ / 2.2 × 10⁻¹³ |
 
 Multiwfn asks to be cited wherever it is used:
 
