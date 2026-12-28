@@ -17,7 +17,7 @@ gradient/Hessian. None of them needs or contains output of Multiwfn.
 
 ## Notice: comparison with Multiwfn
 
-During development the reduced density gradient (RDG) and $\mathrm{sign}(\lambda_2)\rho$
+During development the reduced density gradient (RDG) and sign(λ₂)ρ
 of the water dimer (`water_dimer.wfn`, RHF/6-311++G(d,p)) were also compared, by hand,
 with those evaluated by Multiwfn 3.8(dev), update of 8 December 2024. No code of Multiwfn
 is included in or distributed with this plugin, and its author has not reviewed or endorsed
@@ -25,9 +25,9 @@ it.
 
 | Point (bohr) | Quantity | This plugin (v0.0.1) | Multiwfn | |Δ| |
 |---|---|---|---|---|
-| `(-0.5, 0.0, 0.0)` | $\mathrm{sign}(\lambda_2)\rho$ | −0.06803160 | −0.06803160 | 2.9 × 10⁻¹² |
+| `(-0.5, 0.0, 0.0)` | sign(λ₂)ρ | −0.06803160 | −0.06803160 | 2.9 × 10⁻¹² |
 | `(0.2, 0.5, 0.3)` | RDG | 0.51060705 | 0.51060705 | 2.9 × 10⁻¹¹ |
-| `(0.2, 0.5, 0.3)` | $\mathrm{sign}(\lambda_2)\rho$ | −0.01934588 | −0.01934588 | 5.0 × 10⁻¹² |
+| `(0.2, 0.5, 0.3)` | sign(λ₂)ρ | −0.01934588 | −0.01934588 | 5.0 × 10⁻¹² |
 
 Multiwfn asks to be cited wherever it is used:
 
