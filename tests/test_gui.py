@@ -301,9 +301,7 @@ def test_in_memory_reuse_cube_export_and_save_image_error(
     window.close()
 
 
-def test_external_file_change_reloads_instead_of_reusing_grid(
-    context, qapp, tmp_path
-):
+def test_external_file_change_reloads_instead_of_reusing_grid(context, qapp, tmp_path):
     import shutil
 
     path = tmp_path / "h2o.wfn"
@@ -347,9 +345,7 @@ def test_external_file_change_reloads_instead_of_reusing_grid(
     window.close()
 
 
-def test_draw_failure_shows_status_instead_of_propagating(
-    context, qapp, monkeypatch
-):
+def test_draw_failure_shows_status_instead_of_propagating(context, qapp, monkeypatch):
     from nci_analyzer import gui as gui_module
 
     context.menus["Extensions/NCI Analyzer..."]()
