@@ -114,7 +114,6 @@ def context(qapp):
 def test_open_calculate_scatter_and_project_roundtrip(context, qapp, tmp_path):
     context.menus["Extensions/NCI Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
-    window._cache_dir = str(tmp_path / "cache")
     assert window.load_file(os.path.join(FOLDER, "water_dimer.wfn"))
     assert context.draw_calls == 1
 
@@ -155,7 +154,6 @@ def test_open_calculate_scatter_and_project_roundtrip(context, qapp, tmp_path):
 def test_color_and_scatter_range_invariants(context, qapp, tmp_path):
     context.menus["Extensions/NCI Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
-    window._cache_dir = str(tmp_path / "cache")
     assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
     window.spacing_spin.setValue(0.45)
     window.margin_spin.setValue(1.0)
@@ -197,7 +195,6 @@ def test_color_and_scatter_range_invariants(context, qapp, tmp_path):
 def test_scalar_bar_actor_does_not_trigger_redraw_loop(context, qapp, tmp_path):
     context.menus["Extensions/NCI Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
-    window._cache_dir = str(tmp_path / "cache")
     assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
 
     # Simulate PyVista adding a scalar bar actor to plotter.actors & plotter.scalar_bars
@@ -209,18 +206,11 @@ def test_scalar_bar_actor_does_not_trigger_redraw_loop(context, qapp, tmp_path):
     window.close()
 
 
-def test_restore_syncs_colormap_color_range_and_loads_cache(context, qapp, tmp_path):
-    from nci_analyzer import nci
-    from nci_analyzer.wavefunction import read_wfn
-
+def test_restore_syncs_colormap_and_color_range(context, qapp, tmp_path):
     wfn_path = os.path.join(FOLDER, "h2o_631gd.wfn")
-    cache_dir = str(tmp_path / "cache")
-    grid = nci.compute_grid(read_wfn(wfn_path), spacing=0.45, margin=1.0)
-    nci.save_cached_grid(wfn_path, 0.45, 1.0, grid, cache_dir=cache_dir)
 
     context.menus["Extensions/NCI Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
-    window._cache_dir = cache_dir
     window.load_file(wfn_path)
 
     window.restore(
@@ -236,16 +226,15 @@ def test_restore_syncs_colormap_color_range_and_loads_cache(context, qapp, tmp_p
     assert window.cmin_spin.value() == pytest.approx(-0.050)
     assert window.cmax_spin.value() == pytest.approx(0.040)
     assert window.cmap_choice.currentData() == "coolwarm"
-    assert window.grid is not None
-    assert "(cached)" in window.status.text()
-    assert window.cube_button.isEnabled()
+    # No disk cache: restore loads the file but does not resurrect a grid.
+    assert window.grid is None
+    assert not window.cube_button.isEnabled()
     window.close()
 
 
 def test_stale_worker_signals_ignored_after_stop(context, qapp, tmp_path):
     context.menus["Extensions/NCI Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
-    window._cache_dir = str(tmp_path / "cache")
     assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
     window.status.setText("Idle")
 
@@ -257,12 +246,11 @@ def test_stale_worker_signals_ignored_after_stop(context, qapp, tmp_path):
     window.close()
 
 
-def test_cache_hit_cube_export_and_save_image_error(
+def test_in_memory_reuse_cube_export_and_save_image_error(
     context, qapp, tmp_path, monkeypatch
 ):
     context.menus["Extensions/NCI Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
-    window._cache_dir = str(tmp_path / "cache")
     assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
 
     window.spacing_spin.setValue(0.45)
@@ -271,14 +259,14 @@ def test_cache_hit_cube_export_and_save_image_error(
     assert window._worker is not None
     assert window._worker.wait(30000)
     qapp.processEvents()
-    assert "(cached)" not in window.status.text()
+    assert "(in memory)" not in window.status.text()
 
-    # Second run with identical settings hits disk cache synchronously
-    window.grid = None
+    # Second run with identical settings reuses the in-memory grid.
+    grid = window.grid
     window.start_calculation()
     assert window._worker is None
-    assert window.grid is not None
-    assert "(cached)" in window.status.text()
+    assert window.grid is grid
+    assert "(in memory)" in window.status.text()
 
     # Export Gaussian .cube via GUI
     cube_out = tmp_path / "exported_rdg.cube"
@@ -310,4 +298,112 @@ def test_cache_hit_cube_export_and_save_image_error(
     )
     window._scatter.save_image()
     assert len(errors) == 1
+    window.close()
+
+
+def test_external_file_change_reloads_instead_of_reusing_grid(
+    context, qapp, tmp_path
+):
+    import shutil
+
+    path = tmp_path / "h2o.wfn"
+    shutil.copy(os.path.join(FOLDER, "h2o_631gd.wfn"), path)
+
+    context.menus["Extensions/NCI Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file(str(path))
+    window.spacing_spin.setValue(0.45)
+    window.margin_spin.setValue(1.0)
+    window.start_calculation()
+    assert window._worker.wait(30000)
+    qapp.processEvents()
+    grid = window.grid
+    assert grid is not None
+
+    # Unchanged file: identical settings reuse the in-memory grid.
+    window.start_calculation()
+    assert window._worker is None
+    assert window.grid is grid
+    assert "(in memory)" in window.status.text()
+
+    # External rewrite (size and mtime change): Calculate must reload the
+    # file and recompute, not hand back the stale grid.
+    with open(path, "ab") as handle:
+        handle.write(b"\n")
+    stat = path.stat()
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    window.start_calculation()
+    assert window._worker is not None
+    assert window._worker.wait(30000)
+    qapp.processEvents()
+    assert window.grid is not None and window.grid is not grid
+    assert "(in memory)" not in window.status.text()
+
+    # And the reloaded file reuses again while it stays unchanged.
+    grid = window.grid
+    window.start_calculation()
+    assert window._worker is None
+    assert window.grid is grid
+    window.close()
+
+
+def test_draw_failure_shows_status_instead_of_propagating(
+    context, qapp, monkeypatch
+):
+    from nci_analyzer import gui as gui_module
+
+    context.menus["Extensions/NCI Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
+    window.grid = object()
+
+    def raise_memory(*args, **kwargs):
+        raise MemoryError("out of memory building isosurface")
+
+    monkeypatch.setattr(gui_module.nci, "isosurface_mesh", raise_memory)
+    window.draw()  # must not raise
+    assert "Could not draw isosurface" in window.status.text()
+    assert "out of memory" in window.status.text()
+    window.grid = None
+    window.close()
+
+
+def test_external_change_reload_failure_clears_stale_results(
+    context, qapp, tmp_path, monkeypatch
+):
+    import shutil
+
+    path = tmp_path / "h2o.wfn"
+    shutil.copy(os.path.join(FOLDER, "h2o_631gd.wfn"), path)
+
+    context.menus["Extensions/NCI Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file(str(path))
+    window.spacing_spin.setValue(0.45)
+    window.margin_spin.setValue(1.0)
+    window.start_calculation()
+    assert window._worker.wait(30000)
+    qapp.processEvents()
+    assert window.grid is not None
+    assert window.scatter_button.isEnabled()
+    assert window.cube_button.isEnabled()
+
+    # External rewrite corrupts the file: reload fails, and the old grid
+    # must not remain exportable as if it matched the file on disk.
+    errors = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox,
+        "critical",
+        staticmethod(lambda *args, **kwargs: errors.append(args)),
+    )
+    path.write_bytes(b"not a wavefunction\n")
+    stat = path.stat()
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    window.start_calculation()
+    assert errors
+    assert window._worker is None
+    assert window.grid is None
+    assert not window.scatter_button.isEnabled()
+    assert not window.cube_button.isEnabled()
+    assert "previous NCI results cleared" in window.status.text()
     window.close()

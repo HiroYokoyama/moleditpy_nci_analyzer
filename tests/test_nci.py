@@ -181,47 +181,77 @@ def test_isosurface_mesh_edge_cases():
     assert nci.isosurface_mesh(grid, isovalue=0.5, rho_cutoff=0.0) is None
 
 
-def test_disk_cache_roundtrip_and_invalidation(tmp_path):
-    src = os.path.join(FOLDER, "h2o_631gd.wfn")
-    wfn_copy = tmp_path / "h2o_copy.wfn"
-    with open(src, "rb") as handle:
-        wfn_copy.write_bytes(handle.read())
+def test_no_disk_cache_api():
+    assert not hasattr(nci, "CACHE_DIR")
+    assert not hasattr(nci, "load_cached_grid")
+    assert not hasattr(nci, "save_cached_grid")
 
-    wfn = read_wfn(str(wfn_copy))
-    grid = nci.compute_grid(wfn, spacing=0.4, margin=1.0)
-    cache_dir = str(tmp_path / "cache")
 
-    saved = nci.save_cached_grid(str(wfn_copy), 0.4, 1.0, grid, cache_dir=cache_dir)
-    assert saved is not None and os.path.isfile(saved)
+def test_evaluate_points_rejects_nonpositive_chunk():
+    wfn = load("h2o_631gd.wfn")
+    for chunk in (0, -1):
+        with pytest.raises(ValueError):
+            nci.evaluate_points(wfn, [[0.0, 0.0, 0.0]], chunk=chunk)
 
-    loaded = nci.load_cached_grid(str(wfn_copy), 0.4, 1.0, cache_dir=cache_dir)
-    assert loaded is not None
-    assert np.array_equal(loaded.origin, grid.origin)
-    assert loaded.spacing == pytest.approx(grid.spacing)
-    assert np.allclose(loaded.rho, grid.rho)
-    assert np.allclose(loaded.rdg, grid.rdg)
-    assert np.allclose(loaded.sign_lambda2_rho, grid.sign_lambda2_rho)
 
-    # Invalidation on spacing/margin/version change
-    assert nci.load_cached_grid(str(wfn_copy), 0.3, 1.0, cache_dir=cache_dir) is None
-    assert nci.load_cached_grid(str(wfn_copy), 0.4, 2.0, cache_dir=cache_dir) is None
-    assert (
-        nci.load_cached_grid(
-            str(wfn_copy), 0.4, 1.0, cache_dir=cache_dir, version="0.0.1"
-        )
-        is None
-    )
+def test_compute_grid_rejects_oversized_grid():
+    wfn = load("h2o_631gd.wfn")
+    with pytest.raises(ValueError, match="points"):
+        nci.compute_grid(wfn, spacing=0.05, margin=10.0)
 
-    # Corrupt cache file returns None cleanly
-    with open(saved, "wb") as handle:
-        handle.write(b"not a valid npz file")
-    assert nci.load_cached_grid(str(wfn_copy), 0.4, 1.0, cache_dir=cache_dir) is None
 
-    # Re-save, then modify source .wfn bytes -> SHA-256 changes -> cache miss
-    nci.save_cached_grid(str(wfn_copy), 0.4, 1.0, grid, cache_dir=cache_dir)
-    wfn_copy.write_bytes(wfn_copy.read_bytes() + b"\n")
-    assert nci.load_cached_grid(str(wfn_copy), 0.4, 1.0, cache_dir=cache_dir) is None
+def test_grid_cap_allows_large_systems_but_bounds_memory(monkeypatch):
+    # A ~50 bohr system at spacing 0.2 / margin 3 needs ~22M points and
+    # must stay computable; retained memory is 24 bytes/point (3 float64).
+    assert nci.MAX_GRID_POINTS >= 22_000_000
+    assert nci.MAX_GRID_POINTS * 24 < 1_000_000_000
+    wfn = load("h2o_631gd.wfn")
+    monkeypatch.setattr(nci, "MAX_GRID_POINTS", 1000)
+    with pytest.raises(ValueError, match=r"increase the spacing.*limit 1,000"):
+        nci.compute_grid(wfn, spacing=0.2, margin=1.0)
 
+
+def test_validate_wavefunction_rejects_unphysical_values():
+    from nci_analyzer.wavefunction import Wavefunction, WfnError
+
+    cases = [
+        Wavefunction(["H"], [[0, 0, 0]], [1], [0], [1], [-0.5], [[1.0]], [1.0]),
+        Wavefunction(["H"], [[0, 0, 0]], [1], [0], [1], [0.5], [[1.0]], [-1.0]),
+        Wavefunction(
+            ["H"], [[0, 0, 0]], [1], [0], [1], [0.5], [[float("nan")]], [1.0]
+        ),
+    ]
+    for wfn in cases:
+        with pytest.raises(WfnError):
+            nci.validate_wavefunction(wfn)
+    good = load("h2o_631gd.wfn")
+    assert nci.validate_wavefunction(good) is good
+
+
+def test_validate_wavefunction_rejects_unphysical_core_density():
+    import numpy as np
+
+    from nci_analyzer.wavefunction import WfnError
+
+    for exponents, coefficients in (
+        ([-1.0], [1.0]),
+        ([0.0], [1.0]),
+        ([float("nan")], [1.0]),
+        ([1.0], [float("inf")]),
+        ([1.0], [float("nan")]),
+    ):
+        wfn = load("h2o_631gd.wfn")
+        wfn.core_centers = np.array([0])
+        wfn.core_exponents = np.array(exponents)
+        wfn.core_coefficients = np.array(coefficients)
+        with pytest.raises(WfnError):
+            nci.validate_wavefunction(wfn)
+    # A negative fit coefficient is legitimate; only exponents must be > 0.
+    wfn = load("h2o_631gd.wfn")
+    wfn.core_centers = np.array([0, 0])
+    wfn.core_exponents = np.array([5.0, 1.0])
+    wfn.core_coefficients = np.array([2.0, -0.1])
+    assert nci.validate_wavefunction(wfn) is wfn
 
 def test_write_cube_rdg_and_sign_lambda2_rho(tmp_path):
     wfn = load("h2o_631gd.wfn")

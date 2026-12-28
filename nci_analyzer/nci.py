@@ -9,22 +9,16 @@ Reference:
 
 from __future__ import annotations
 
-import hashlib
-import logging
 import math
 import os
-import tempfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 
 import numpy as np
 
 from . import PLUGIN_VERSION
-from .wavefunction import _ELEMENTS, BOHR_TO_ANGSTROM
+from .wavefunction import _ELEMENTS, BOHR_TO_ANGSTROM, WfnError
 
-_LOG = logging.getLogger(__name__)
-#: Default directory for cached NCI grids.
-CACHE_DIR = os.path.join(os.path.expanduser("~"), ".moleditpy", "nci_analyzer", "cache")
 _SYMBOL_TO_Z = {sym: z for z, sym in enumerate(_ELEMENTS) if sym}
 _SYMBOL_TO_Z.update({"D": 1, "T": 1})
 
@@ -35,6 +29,44 @@ RDG_MASK_VALUE = 100.0
 _MIN_RHO = 1e-12
 _CHUNK = 4096
 _THREADS = min(4, max(1, os.cpu_count() or 1))
+#: Upper bound on grid points. The grid retains three float64 arrays
+#: (rho, rdg, sign_lambda2_rho) = 24 bytes/point, so 32M points retain
+#: ~768 MB. Drawing adds a masked copy (8 bytes/point) and PyVista
+#: point_data (16 bytes/point), and contour/smoothing copies come on
+#: top of that, so peak use at the cap is well over 1.5 GB, roughly
+#: 2 GB. During evaluation, slab buffers are bounded to _THREADS
+#: planes at a time (24 bytes/plane-point plus the shared yz table at
+#: 16 bytes/plane-point); for a very flat grid one plane can approach
+#: half the total points, adding several hundred MB transiently. The
+#: cap is a guard against the multi-GB allocation an unchecked fine
+#: grid would request, not a guarantee of fitting in low memory.
+MAX_GRID_POINTS = 32_000_000
+
+
+def validate_wavefunction(wfn):
+    """Reject unphysical values in a loaded wavefunction.
+
+    Kept outside the canonical wavefunction.py, which is shared verbatim
+    across plugins; call right after loading.
+    """
+    for name, values in (
+        ("coordinates", wfn.coords),
+        ("charges", wfn.charges),
+        ("exponents", wfn.exponents),
+        ("coefficients", wfn.coefficients),
+        ("occupations", wfn.occupations),
+        ("core exponents", wfn.core_exponents),
+        ("core coefficients", wfn.core_coefficients),
+    ):
+        if not np.isfinite(values).all():
+            raise WfnError(f"The {name} of the file are not finite numbers.")
+    if (wfn.exponents <= 0).any():
+        raise WfnError("The file has a Gaussian exponent that is not positive.")
+    if (wfn.occupations < 0).any():
+        raise WfnError("The file has a negative orbital occupation.")
+    if (wfn.core_exponents <= 0).any():
+        raise WfnError("The file has a core-density exponent that is not positive.")
+    return wfn
 
 
 @dataclass
@@ -64,6 +96,8 @@ def evaluate_points(wfn, points, chunk=_CHUNK, cancelled=None):
     sign_lambda2_rho to 0.0 so vacuum points never generate spurious contours.
     Returns None if *cancelled* returns True between chunks.
     """
+    if chunk <= 0:
+        raise ValueError("Chunk size must be positive.")
     pts = np.asarray(points, dtype=float).reshape(-1, 3)
     n = len(pts)
     rho_out = np.empty(n, dtype=float)
@@ -118,20 +152,31 @@ def compute_grid(wfn, spacing=0.20, margin=3.0, progress=None, cancelled=None):
     """
     xs, ys, zs = grid_axes(wfn, spacing=spacing, margin=margin)
     nx, ny, nz = len(xs), len(ys), len(zs)
+    if nx * ny * nz > MAX_GRID_POINTS:
+        raise ValueError(
+            f"Grid would hold {nx * ny * nz:,} points; increase the spacing "
+            f"or reduce the margin (limit {MAX_GRID_POINTS:,})."
+        )
     yy, zz = np.meshgrid(ys, zs, indexing="ij")
     yz = np.column_stack([yy.ravel(), zz.ravel()])
+    del yy, zz
     plane_n = len(yz)
 
     def eval_slab(ix):
         if cancelled is not None and cancelled():
             return None
-        pts = np.empty((plane_n, 3), dtype=float)
-        pts[:, 0] = xs[ix]
-        pts[:, 1:] = yz
-        evaluated = evaluate_points(wfn, pts, cancelled=cancelled)
-        if evaluated is None:
-            return None
-        rho, rdg, sl2 = evaluated
+        rho = np.empty(plane_n, dtype=float)
+        rdg = np.empty(plane_n, dtype=float)
+        sl2 = np.empty(plane_n, dtype=float)
+        for start in range(0, plane_n, _CHUNK):
+            end = min(start + _CHUNK, plane_n)
+            pts = np.empty((end - start, 3), dtype=float)
+            pts[:, 0] = xs[ix]
+            pts[:, 1:] = yz[start:end]
+            evaluated = evaluate_points(wfn, pts, cancelled=cancelled)
+            if evaluated is None:
+                return None
+            rho[start:end], rdg[start:end], sl2[start:end] = evaluated
         return (
             ix,
             rho.reshape(ny, nz),
@@ -145,24 +190,34 @@ def compute_grid(wfn, spacing=0.20, margin=3.0, progress=None, cancelled=None):
     if progress is not None:
         progress("Evaluating NCI grid...", 0.0)
 
+    # Keep only a bounded number of slabs in flight so completed slab
+    # buffers cannot accumulate to a second copy of the whole grid.
     done = 0
+    next_ix = 0
     with ThreadPoolExecutor(max_workers=_THREADS) as pool:
-        futures = [pool.submit(eval_slab, ix) for ix in range(nx)]
-        for fut in futures:
+        pending = set()
+        while next_ix < nx or pending:
+            while next_ix < nx and len(pending) < _THREADS:
+                pending.add(pool.submit(eval_slab, next_ix))
+                next_ix += 1
             if cancelled is not None and cancelled():
-                for pending in futures:
-                    pending.cancel()
+                for fut in pending:
+                    fut.cancel()
                 return None
-            res = fut.result()
-            if res is None:
-                return None
-            ix, r_s, g_s, s_s = res
-            rho_grid[ix] = r_s
-            rdg_grid[ix] = g_s
-            sl2_grid[ix] = s_s
-            done += 1
-            if progress is not None:
-                progress("Evaluating NCI grid...", done / nx)
+            finished, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for fut in finished:
+                res = fut.result()
+                if res is None:
+                    for other in pending:
+                        other.cancel()
+                    return None
+                ix, r_s, g_s, s_s = res
+                rho_grid[ix] = r_s
+                rdg_grid[ix] = g_s
+                sl2_grid[ix] = s_s
+                done += 1
+                if progress is not None:
+                    progress("Evaluating NCI grid...", done / nx)
 
     origin = np.array([xs[0], ys[0], zs[0]], dtype=float)
     return NciGrid(
@@ -211,102 +266,6 @@ def isosurface_mesh(grid, isovalue=0.5, rho_cutoff=0.05, smooth=True):
     if smooth:
         surf = surf.smooth(n_iter=15, relaxation_factor=0.1)
     return surf
-
-
-def cache_key(path, spacing, margin, version=PLUGIN_VERSION):
-    """Return a SHA-256 hex key for *path*, (*spacing*, *margin*) and *version*."""
-    hasher = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for block in iter(lambda: handle.read(65536), b""):
-            hasher.update(block)
-    params = f"|{float(spacing):.6f}|{float(margin):.6f}|{version}".encode()
-    hasher.update(params)
-    return hasher.hexdigest()
-
-
-def cache_path(path, spacing, margin, cache_dir=CACHE_DIR, version=PLUGIN_VERSION):
-    """Return the .npz cache file path for a wavefunction and grid parameters."""
-    key = cache_key(path, spacing, margin, version=version)
-    return os.path.join(cache_dir, f"{key}.npz")
-
-
-def load_cached_grid(
-    path, spacing, margin, cache_dir=CACHE_DIR, version=PLUGIN_VERSION
-):
-    """Load a previously cached NciGrid if present and valid, else return None."""
-    if not path or not os.path.isfile(path):
-        return None
-    try:
-        target = cache_path(path, spacing, margin, cache_dir=cache_dir, version=version)
-    except OSError:
-        return None
-    if not os.path.isfile(target):
-        return None
-    try:
-        with np.load(target, allow_pickle=False) as data:
-            stored_version = str(data["version"].item())
-            if stored_version != str(version):
-                return None
-            origin = np.asarray(data["origin"], dtype=float)
-            spacing_val = float(data["spacing"].item())
-            rho = np.asarray(data["rho"], dtype=float)
-            rdg = np.asarray(data["rdg"], dtype=float)
-            sl2 = np.asarray(data["sign_lambda2_rho"], dtype=float)
-            if (
-                origin.shape != (3,)
-                or rho.ndim != 3
-                or not (rho.shape == rdg.shape == sl2.shape)
-            ):
-                return None
-            return NciGrid(
-                origin=origin,
-                spacing=spacing_val,
-                rho=rho,
-                rdg=rdg,
-                sign_lambda2_rho=sl2,
-                version=stored_version,
-            )
-    except (OSError, ValueError, KeyError, EOFError) as exc:
-        _LOG.warning("NCI Analyzer: ignoring unreadable cache %s: %s", target, exc)
-        return None
-
-
-def save_cached_grid(
-    path, spacing, margin, grid, cache_dir=CACHE_DIR, version=PLUGIN_VERSION
-):
-    """Save *grid* to the disk cache. Returns the cache file path, or None on failure."""
-    if not path or not os.path.isfile(path) or grid is None:
-        return None
-    tmp_path = None
-    try:
-        target = cache_path(path, spacing, margin, cache_dir=cache_dir, version=version)
-        os.makedirs(cache_dir, exist_ok=True)
-        fd, tmp_path = tempfile.mkstemp(dir=cache_dir, suffix=".tmp")
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                np.savez_compressed(
-                    handle,
-                    origin=np.asarray(grid.origin, dtype=float),
-                    spacing=np.array(float(grid.spacing), dtype=float),
-                    rho=np.asarray(grid.rho, dtype=float),
-                    rdg=np.asarray(grid.rdg, dtype=float),
-                    sign_lambda2_rho=np.asarray(grid.sign_lambda2_rho, dtype=float),
-                    version=np.array(str(version)),
-                )
-        except Exception:
-            if tmp_path and os.path.exists(tmp_path):
-                os.unlink(tmp_path)
-            raise
-        os.replace(tmp_path, target)
-        return target
-    except OSError as exc:
-        _LOG.warning("NCI Analyzer: failed to save grid cache: %s", exc)
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-        return None
 
 
 def write_cube(path, wfn, grid, field="rdg"):
