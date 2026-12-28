@@ -22,7 +22,7 @@ interactive 2D RDG vs. sign(λ₂)ρ scatter diagrams.
 ## Usage
 
 1. Generate a `.wfn` or `.wfx` file (e.g. `orca_2aim name` for ORCA, `Output=WFN`/`Output=WFX` for Gaussian).
-2. Choose **Extensions ▸ NCI Analyzer...** in MoleditPy.
+2. Choose **Analysis ▸ Wavefunction ▸ NCI Analyzer...** in MoleditPy.
 3. Click **Open WFN/WFX File...**, adjust grid spacing/margin if desired, and click **Calculate NCI Grid**.
 4. Adjust RDG isovalue, ρ cutoff, color range, colormap, and opacity interactively without recomputing the grid, or open **2D Scatter Plot...** to inspect and export PNG/PDF/SVG/CSV.
 
