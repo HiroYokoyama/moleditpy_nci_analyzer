@@ -63,6 +63,17 @@ _SCATTER_KEYS = frozenset(
 )
 
 
+def _file_stamp(path):
+    """Identity of a file on disk: (absolute path, mtime_ns, size) or None."""
+    if not path:
+        return None
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return (os.path.abspath(path), stat.st_mtime_ns, stat.st_size)
+
+
 def discard(window):
     """Shut down a closed window before releasing it."""
     try:
@@ -171,6 +182,8 @@ class NciDialog(QDialog):
         self._abandoned_workers = []
         self._scatter = None
         self._grid_margin = None
+        self._file_stamp = None
+        self._grid_file_stamp = None
         self.opening = False
 
         self.timer = QTimer(self)
@@ -394,6 +407,9 @@ class NciDialog(QDialog):
 
     def load_file(self, path, expected=None):
         self._stop_worker()
+        # Stamp before reading: if the file changes while it is being read,
+        # the next Calculate sees a mismatch and reloads instead of reusing.
+        stamp = _file_stamp(path)
         try:
             wfn = nci.validate_wavefunction(read_wfn(path))
         except (OSError, WfnError) as exc:
@@ -412,8 +428,10 @@ class NciDialog(QDialog):
         self.clear_overlay()
         self.wfn = wfn
         self.path = path
+        self._file_stamp = stamp
         self.grid = None
         self._grid_margin = None
+        self._grid_file_stamp = None
         self.calc_button.setEnabled(True)
         self.scatter_button.setEnabled(False)
         self.cube_button.setEnabled(False)
@@ -492,6 +510,8 @@ class NciDialog(QDialog):
             self.wfn = None
             self.grid = None
             self._grid_margin = None
+            self._file_stamp = None
+            self._grid_file_stamp = None
             self._molecule = None
             self._molecule_actors = {}
             self._tracked_host = False
@@ -518,10 +538,17 @@ class NciDialog(QDialog):
         )
         settings.save_settings(self.settings)
 
+        # The file may have been rewritten externally since it was loaded;
+        # the in-memory wavefunction (and any grid from it) would be stale.
+        if self.path and _file_stamp(self.path) != self._file_stamp:
+            if not self.load_file(self.path):
+                return
+
         if (
             self.grid is not None
             and spacing == self.grid.spacing
             and margin == self._grid_margin
+            and self._grid_file_stamp == self._file_stamp
         ):
             self._apply_grid(self.grid, tag=" (in memory)", mark_modified=False)
             return
@@ -582,6 +609,7 @@ class NciDialog(QDialog):
         if not self._is_active_worker():
             return
         self._grid_margin = self._worker.margin
+        self._grid_file_stamp = self._file_stamp
         self._apply_grid(grid)
 
     def _on_failed(self, message):
@@ -636,29 +664,39 @@ class NciDialog(QDialog):
         plotter = self.context.plotter
         if plotter is None:
             return
-        plotter.remove_actor(_OVERLAY, render=False)
-        if self.grid is None or not self.settings["show_surface"]:
-            plotter.render()
-            return
-        mesh = nci.isosurface_mesh(
-            self.grid,
-            isovalue=self.settings["isovalue"],
-            rho_cutoff=self.settings["rho_cutoff"],
-            smooth=self.settings["smooth"],
-        )
-        if mesh is not None:
-            plotter.add_mesh(
-                mesh,
-                name=_OVERLAY,
-                scalars="sign_lambda2_rho",
-                cmap=self.settings["colormap"],
-                clim=[self.settings["color_min"], self.settings["color_max"]],
-                opacity=self.settings["opacity"],
-                show_scalar_bar=True,
-                reset_camera=False,
-                render=False,
+        try:
+            plotter.remove_actor(_OVERLAY, render=False)
+            if self.grid is None or not self.settings["show_surface"]:
+                plotter.render()
+                return
+            mesh = nci.isosurface_mesh(
+                self.grid,
+                isovalue=self.settings["isovalue"],
+                rho_cutoff=self.settings["rho_cutoff"],
+                smooth=self.settings["smooth"],
             )
-        plotter.render()
+            if mesh is not None:
+                plotter.add_mesh(
+                    mesh,
+                    name=_OVERLAY,
+                    scalars="sign_lambda2_rho",
+                    cmap=self.settings["colormap"],
+                    clim=[self.settings["color_min"], self.settings["color_max"]],
+                    opacity=self.settings["opacity"],
+                    show_scalar_bar=True,
+                    reset_camera=False,
+                    render=False,
+                )
+            plotter.render()
+        except (MemoryError, RuntimeError, ValueError) as exc:
+            # draw() runs from settings slots; a failed isosurface build
+            # (out of memory, PyVista/VTK error) must not propagate there.
+            _LOG.exception("Could not draw NCI isosurface")
+            try:
+                plotter.remove_actor(_OVERLAY, render=False)
+            except Exception:
+                pass
+            self.status.setText(f"Could not draw isosurface: {exc}")
 
     def open_scatter(self):
         if self.grid is None:

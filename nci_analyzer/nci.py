@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 import os
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 
 import numpy as np
@@ -31,9 +31,15 @@ _CHUNK = 4096
 _THREADS = min(4, max(1, os.cpu_count() or 1))
 #: Upper bound on grid points. The grid retains three float64 arrays
 #: (rho, rdg, sign_lambda2_rho) = 24 bytes/point, so 32M points retain
-#: ~768 MB; isosurface masking/PyVista copies add roughly another
-#: 24 bytes/point transiently (~1.5 GB peak), still short of the
-#: multi-GB allocation an unchecked fine grid would request.
+#: ~768 MB. Drawing adds a masked copy (8 bytes/point) and PyVista
+#: point_data (16 bytes/point), and contour/smoothing copies come on
+#: top of that, so peak use at the cap is well over 1.5 GB, roughly
+#: 2 GB. During evaluation, slab buffers are bounded to _THREADS
+#: planes at a time (24 bytes/plane-point plus the shared yz table at
+#: 16 bytes/plane-point); for a very flat grid one plane can approach
+#: half the total points, adding several hundred MB transiently. The
+#: cap is a guard against the multi-GB allocation an unchecked fine
+#: grid would request, not a guarantee of fitting in low memory.
 MAX_GRID_POINTS = 32_000_000
 
 
@@ -153,18 +159,24 @@ def compute_grid(wfn, spacing=0.20, margin=3.0, progress=None, cancelled=None):
         )
     yy, zz = np.meshgrid(ys, zs, indexing="ij")
     yz = np.column_stack([yy.ravel(), zz.ravel()])
+    del yy, zz
     plane_n = len(yz)
 
     def eval_slab(ix):
         if cancelled is not None and cancelled():
             return None
-        pts = np.empty((plane_n, 3), dtype=float)
-        pts[:, 0] = xs[ix]
-        pts[:, 1:] = yz
-        evaluated = evaluate_points(wfn, pts, cancelled=cancelled)
-        if evaluated is None:
-            return None
-        rho, rdg, sl2 = evaluated
+        rho = np.empty(plane_n, dtype=float)
+        rdg = np.empty(plane_n, dtype=float)
+        sl2 = np.empty(plane_n, dtype=float)
+        for start in range(0, plane_n, _CHUNK):
+            end = min(start + _CHUNK, plane_n)
+            pts = np.empty((end - start, 3), dtype=float)
+            pts[:, 0] = xs[ix]
+            pts[:, 1:] = yz[start:end]
+            evaluated = evaluate_points(wfn, pts, cancelled=cancelled)
+            if evaluated is None:
+                return None
+            rho[start:end], rdg[start:end], sl2[start:end] = evaluated
         return (
             ix,
             rho.reshape(ny, nz),
@@ -178,24 +190,34 @@ def compute_grid(wfn, spacing=0.20, margin=3.0, progress=None, cancelled=None):
     if progress is not None:
         progress("Evaluating NCI grid...", 0.0)
 
+    # Keep only a bounded number of slabs in flight so completed slab
+    # buffers cannot accumulate to a second copy of the whole grid.
     done = 0
+    next_ix = 0
     with ThreadPoolExecutor(max_workers=_THREADS) as pool:
-        futures = [pool.submit(eval_slab, ix) for ix in range(nx)]
-        for fut in futures:
+        pending = set()
+        while next_ix < nx or pending:
+            while next_ix < nx and len(pending) < _THREADS:
+                pending.add(pool.submit(eval_slab, next_ix))
+                next_ix += 1
             if cancelled is not None and cancelled():
-                for pending in futures:
-                    pending.cancel()
+                for fut in pending:
+                    fut.cancel()
                 return None
-            res = fut.result()
-            if res is None:
-                return None
-            ix, r_s, g_s, s_s = res
-            rho_grid[ix] = r_s
-            rdg_grid[ix] = g_s
-            sl2_grid[ix] = s_s
-            done += 1
-            if progress is not None:
-                progress("Evaluating NCI grid...", done / nx)
+            finished, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for fut in finished:
+                res = fut.result()
+                if res is None:
+                    for other in pending:
+                        other.cancel()
+                    return None
+                ix, r_s, g_s, s_s = res
+                rho_grid[ix] = r_s
+                rdg_grid[ix] = g_s
+                sl2_grid[ix] = s_s
+                done += 1
+                if progress is not None:
+                    progress("Evaluating NCI grid...", done / nx)
 
     origin = np.array([xs[0], ys[0], zs[0]], dtype=float)
     return NciGrid(
