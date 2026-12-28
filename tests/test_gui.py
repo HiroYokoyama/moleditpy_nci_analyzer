@@ -112,7 +112,7 @@ def context(qapp):
 
 
 def test_open_calculate_scatter_and_project_roundtrip(context, qapp, tmp_path):
-    context.menus["Extensions/NCI Analyzer..."]()
+    context.menus["Analysis/Wavefunction/NCI Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
     assert window.load_file(os.path.join(FOLDER, "water_dimer.wfn"))
     assert context.draw_calls == 1
@@ -152,7 +152,7 @@ def test_open_calculate_scatter_and_project_roundtrip(context, qapp, tmp_path):
 
 
 def test_color_and_scatter_range_invariants(context, qapp, tmp_path):
-    context.menus["Extensions/NCI Analyzer..."]()
+    context.menus["Analysis/Wavefunction/NCI Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
     assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
     window.spacing_spin.setValue(0.45)
@@ -193,7 +193,7 @@ def test_color_and_scatter_range_invariants(context, qapp, tmp_path):
 
 
 def test_scalar_bar_actor_does_not_trigger_redraw_loop(context, qapp, tmp_path):
-    context.menus["Extensions/NCI Analyzer..."]()
+    context.menus["Analysis/Wavefunction/NCI Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
     assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
 
@@ -209,7 +209,7 @@ def test_scalar_bar_actor_does_not_trigger_redraw_loop(context, qapp, tmp_path):
 def test_restore_syncs_colormap_and_color_range(context, qapp, tmp_path):
     wfn_path = os.path.join(FOLDER, "h2o_631gd.wfn")
 
-    context.menus["Extensions/NCI Analyzer..."]()
+    context.menus["Analysis/Wavefunction/NCI Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
     window.load_file(wfn_path)
 
@@ -233,7 +233,7 @@ def test_restore_syncs_colormap_and_color_range(context, qapp, tmp_path):
 
 
 def test_stale_worker_signals_ignored_after_stop(context, qapp, tmp_path):
-    context.menus["Extensions/NCI Analyzer..."]()
+    context.menus["Analysis/Wavefunction/NCI Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
     assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
     window.status.setText("Idle")
@@ -249,7 +249,7 @@ def test_stale_worker_signals_ignored_after_stop(context, qapp, tmp_path):
 def test_in_memory_reuse_cube_export_and_save_image_error(
     context, qapp, tmp_path, monkeypatch
 ):
-    context.menus["Extensions/NCI Analyzer..."]()
+    context.menus["Analysis/Wavefunction/NCI Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
     assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
 
@@ -307,7 +307,7 @@ def test_external_file_change_reloads_instead_of_reusing_grid(context, qapp, tmp
     path = tmp_path / "h2o.wfn"
     shutil.copy(os.path.join(FOLDER, "h2o_631gd.wfn"), path)
 
-    context.menus["Extensions/NCI Analyzer..."]()
+    context.menus["Analysis/Wavefunction/NCI Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
     assert window.load_file(str(path))
     window.spacing_spin.setValue(0.45)
@@ -348,7 +348,7 @@ def test_external_file_change_reloads_instead_of_reusing_grid(context, qapp, tmp
 def test_draw_failure_shows_status_instead_of_propagating(context, qapp, monkeypatch):
     from nci_analyzer import gui as gui_module
 
-    context.menus["Extensions/NCI Analyzer..."]()
+    context.menus["Analysis/Wavefunction/NCI Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
     assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
     window.grid = object()
@@ -372,7 +372,7 @@ def test_external_change_reload_failure_clears_stale_results(
     path = tmp_path / "h2o.wfn"
     shutil.copy(os.path.join(FOLDER, "h2o_631gd.wfn"), path)
 
-    context.menus["Extensions/NCI Analyzer..."]()
+    context.menus["Analysis/Wavefunction/NCI Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
     assert window.load_file(str(path))
     window.spacing_spin.setValue(0.45)
