@@ -1,5 +1,6 @@
 # NCI Analyzer
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25703797.svg)](https://doi.org/10.5281/zenodo.25703797)
 [![MoleditPy](https://img.shields.io/badge/MoleditPy->=5.0.0-3577F7)](https://github.com/HiroYokoyama/python_molecular_editor)
 [![CI](https://github.com/HiroYokoyama/moleditpy_nci_analyzer/actions/workflows/test.yml/badge.svg)](https://github.com/HiroYokoyama/moleditpy_nci_analyzer/actions/workflows/test.yml)
 [![GitHub Release](https://img.shields.io/github/v/release/HiroYokoyama/moleditpy_nci_analyzer)](https://github.com/HiroYokoyama/moleditpy_nci_analyzer/releases)
