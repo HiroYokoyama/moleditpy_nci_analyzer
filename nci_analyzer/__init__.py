@@ -5,7 +5,7 @@ import ntpath
 import os
 
 PLUGIN_NAME = "NCI Analyzer"
-PLUGIN_VERSION = "0.0.4"
+PLUGIN_VERSION = "0.1.0"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Non-covalent interaction (NCI / RDG) analysis of wavefunction files (.wfn, .wfx): "
