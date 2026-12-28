@@ -344,3 +344,26 @@ def test_numerical_regression_points_and_full_grid():
     assert float(grid.rdg.min()) == pytest.approx(0.16818726, rel=1e-6)
     hb_mask = (grid.rdg < 0.5) & (grid.rho < 0.05) & (grid.sign_lambda2_rho < -0.01)
     assert int(np.sum(hb_mask)) == 12
+
+    # Additional full 3D grid regressions: aromatic benzene and ECP+EDF HI
+    extra_grids = [
+        ("benzene.wfn", 0.45, (29, 26, 8), 36.37555743, -10.47228639, 0.06760107),
+        (
+            "gaussian_hi_lanl2dz.wfx",
+            0.35,
+            (10, 10, 19),
+            46.47168764,
+            -45.54712876,
+            0.09553079,
+        ),
+    ]
+    for fname, sp, exp_shape, exp_rho_int, exp_sl2_int, exp_rdg_min in extra_grids:
+        g = nci.compute_grid(load(fname), spacing=sp, margin=1.5)
+        assert g is not None
+        assert g.shape == exp_shape, fname
+        dv_g = g.spacing**3
+        assert float(g.rho.sum() * dv_g) == pytest.approx(exp_rho_int, rel=1e-6), fname
+        assert float(g.sign_lambda2_rho.sum() * dv_g) == pytest.approx(
+            exp_sl2_int, rel=1e-6
+        ), fname
+        assert float(g.rdg.min()) == pytest.approx(exp_rdg_min, rel=1e-6), fname
