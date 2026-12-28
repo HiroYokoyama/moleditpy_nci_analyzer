@@ -1,0 +1,19 @@
+{
+  "source": "nci_analyzer/__init__.py",
+  "title": "NCI Analyzer",
+  "package": "nci_analyzer",
+  "archive": "nci_analyzer_{version}.zip",
+  "assets": [
+    "nci_analyzer_{version}.zip"
+  ],
+  "include": [
+    "README.md",
+    "LICENSE",
+    "COPYING",
+    "LICENSING.md"
+  ],
+  "exclude": [
+    "*/__pycache__/*",
+    "*/.git/*"
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "grid_spacing": 0.22,
+  "grid_margin": 1.5,
+  "show_surface": true,
+  "isovalue": 0.5,
+  "rho_cutoff": 0.05,
+  "color_min": -0.035,
+  "color_max": 0.02,
+  "colormap": "jet",
+  "opacity": 0.85,
+  "smooth": true,
+  "molecule": "host",
+  "molecule_opacity": 0.35,
+  "scatter_x_min": -0.05,
+  "scatter_x_max": 0.05,
+  "scatter_y_max": 2.0,
+  "scatter_dpi": 300
+}

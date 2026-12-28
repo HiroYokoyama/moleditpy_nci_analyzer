@@ -1,0 +1,111 @@
+"""Persistent settings for the NCI Analyzer plugin."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+
+_LOG = logging.getLogger(__name__)
+SETTINGS_FILE = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "settings.json"
+)
+
+COLORMAPS = {
+    "jet": "Blue-Green-Red (jet)",
+    "turbo": "Blue-Green-Red (turbo)",
+    "bwr": "Blue-White-Red (bwr)",
+    "coolwarm": "Cool-Warm",
+    "seismic": "Seismic",
+    "viridis": "Viridis",
+}
+
+MOLECULE_MODES = {
+    "host": "As in MoleditPy",
+    "translucent": "Translucent",
+}
+
+DEFAULTS = {
+    "grid_spacing": 0.20,
+    "grid_margin": 3.0,
+    "show_surface": True,
+    "isovalue": 0.50,
+    "rho_cutoff": 0.05,
+    "color_min": -0.035,
+    "color_max": 0.020,
+    "colormap": "jet",
+    "opacity": 0.85,
+    "smooth": True,
+    "molecule": "host",
+    "molecule_opacity": 0.35,
+    "scatter_x_min": -0.05,
+    "scatter_x_max": 0.05,
+    "scatter_y_max": 2.0,
+    "scatter_dpi": 300,
+}
+
+_BOUNDS = {
+    "grid_spacing": (0.05, 0.50),
+    "grid_margin": (0.5, 10.0),
+    "isovalue": (0.05, 2.0),
+    "rho_cutoff": (0.005, 0.50),
+    "color_min": (-0.50, 0.50),
+    "color_max": (-0.50, 0.50),
+    "opacity": (0.05, 1.0),
+    "molecule_opacity": (0.05, 1.0),
+    "scatter_x_min": (-0.50, 0.50),
+    "scatter_x_max": (-0.50, 0.50),
+    "scatter_y_max": (0.2, 10.0),
+    "scatter_dpi": (72, 600),
+}
+
+_CHOICES = {
+    "colormap": COLORMAPS,
+    "molecule": MOLECULE_MODES,
+}
+
+
+def sanitize(raw):
+    """Return a clean settings dict merged over DEFAULTS."""
+    clean = dict(DEFAULTS)
+    if not isinstance(raw, dict):
+        return clean
+    for key, default in DEFAULTS.items():
+        if key not in raw:
+            continue
+        val = raw[key]
+        if isinstance(default, bool):
+            if isinstance(val, bool):
+                clean[key] = val
+        elif key in _CHOICES:
+            if isinstance(val, str) and val in _CHOICES[key]:
+                clean[key] = val
+        elif key in _BOUNDS:
+            lo, hi = _BOUNDS[key]
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                v = int(val) if isinstance(default, int) else float(val)
+                if lo <= v <= hi:
+                    clean[key] = v
+    if clean["color_min"] >= clean["color_max"]:
+        clean["color_min"] = DEFAULTS["color_min"]
+        clean["color_max"] = DEFAULTS["color_max"]
+    if clean["scatter_x_min"] >= clean["scatter_x_max"]:
+        clean["scatter_x_min"] = DEFAULTS["scatter_x_min"]
+        clean["scatter_x_max"] = DEFAULTS["scatter_x_max"]
+    return clean
+
+
+def load_settings(path=SETTINGS_FILE):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return sanitize(json.load(handle))
+    except (OSError, ValueError):
+        return dict(DEFAULTS)
+
+
+def save_settings(values, path=SETTINGS_FILE):
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(sanitize(values), handle, indent=2)
+    except OSError as exc:
+        _LOG.warning("NCI Analyzer: saving settings failed: %s", exc)

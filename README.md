@@ -1,0 +1,27 @@
+# NCI Analyzer
+
+Non-covalent interaction (NCI / RDG) analysis plugin for [MoleditPy](https://github.com/HiroYokoyama/python_molecular_editor).
+
+Reads wavefunction files (`.wfn` / `.wfx` from ORCA, Gaussian, etc.), evaluates the
+reduced density gradient $\mathrm{RDG}(\mathbf{r})$ and $\mathrm{sign}(\lambda_2)\rho(\mathbf{r})$
+on a 3D grid, renders color-mapped RDG isosurfaces in the 3D viewer, and plots
+interactive 2D RDG vs. $\mathrm{sign}(\lambda_2)\rho$ scatter diagrams.
+
+## Usage
+
+1. Generate a `.wfn` or `.wfx` file (e.g. `orca_2aim name` for ORCA, `Output=WFN`/`Output=WFX` for Gaussian).
+2. Choose **Extensions ▸ NCI Analyzer...** in MoleditPy.
+3. Click **Open WFN/WFX File...**, adjust grid spacing/margin if desired, and click **Calculate NCI Grid**.
+4. Adjust RDG isovalue, $\rho$ cutoff, color range, colormap, and opacity interactively without recomputing the grid, or open **2D Scatter Plot...** to inspect and export PNG/PDF/SVG/CSV.
+
+## Development
+
+Run tests with:
+
+```bash
+python run_tests.py
+```
+
+## License
+
+LGPL-3.0-or-later. See [LICENSE](LICENSE) and [LICENSING.md](LICENSING.md).
