@@ -623,3 +623,196 @@ def test_host_knows_that_bond_orders_are_unknown(context, monkeypatch):
     assert mol.GetIntProp("_xyz_skip_checks") == 1
     assert sum(atom.GetTotalNumHs() for atom in mol.GetAtoms()) == 0
     assert mol.GetRingInfo().NumRings() == 1
+
+
+def test_build_molecule_ghost_atoms_unbonded_and_ecp_preserved():
+    from nci_analyzer import gui as gui_module
+    from nci_analyzer.wavefunction import Wavefunction, read_wfn
+
+    # Single real H + nearby BSSE ghost C (charge 0.0) -> Z=[1, 0], 0 bonds.
+    ghost_pair = Wavefunction(
+        ["H", "C"],
+        [[0.0, 0.0, 0.0], [0.0, 0.0, 2.0]],
+        [1.0, 0.0],
+        [0, 1],
+        [1, 1],
+        [0.5, 0.5],
+        [[0.7, 0.3]],
+        [2.0],
+    )
+    mol_pair = gui_module.build_molecule(ghost_pair)
+    assert [a.GetAtomicNum() for a in mol_pair.GetAtoms()] == [1, 0]
+    assert mol_pair.GetNumBonds() == 0
+
+    # Real H-H with a very close ghost C: H-H remains bonded, ghost stays unbonded.
+    hh_ghost = Wavefunction(
+        ["H", "H", "C"],
+        [[0.0, 0.0, 0.0], [0.0, 0.0, 1.4], [0.0, 0.0, 2.5]],
+        [1.0, 1.0, 0.0],
+        [0, 1],
+        [1, 1],
+        [0.5, 0.5],
+        [[0.7, 0.7]],
+        [2.0],
+    )
+    mol_hh = gui_module.build_molecule(hh_ghost)
+    assert [a.GetAtomicNum() for a in mol_hh.GetAtoms()] == [1, 1, 0]
+    bonds = [
+        tuple(sorted((b.GetBeginAtomIdx(), b.GetEndAtomIdx())))
+        for b in mol_hh.GetBonds()
+    ]
+    assert bonds == [(0, 1)]
+
+    # ECP atom (I, charge 7.0) keeps its atomic number Z=53 and its H-I bond.
+    ecp_wfn = read_wfn(os.path.join(FOLDER, "gaussian_hi_lanl2dz.wfx"))
+    mol_ecp = gui_module.build_molecule(ecp_wfn)
+    assert sorted(a.GetAtomicNum() for a in mol_ecp.GetAtoms()) == [1, 53]
+    assert mol_ecp.GetNumBonds() == 1
+
+
+def test_export_cube_and_csv_survive_reentrant_follow_host(
+    context, qapp, tmp_path, monkeypatch
+):
+    wfn_path = os.path.join(FOLDER, "h2o_631gd.wfn")
+    context.menus["Analysis/Wavefunction/NCI Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+
+    def calc():
+        assert window.load_file(wfn_path)
+        window.spacing_spin.setValue(0.45)
+        window.margin_spin.setValue(1.0)
+        window.start_calculation()
+        assert window._worker.wait(30000)
+        qapp.processEvents()
+        assert window.grid is not None
+
+    # Case 1: follow_host() fires during QInputDialog in export_cube().
+    calc()
+    file_dialog_called = []
+
+    def input_with_reentry(*args, **kwargs):
+        context.current_molecule = Chem.MolFromSmiles("C")
+        window.follow_host()
+        return ("RDG (rdg)", True)
+
+    monkeypatch.setattr(
+        QtWidgets.QInputDialog, "getItem", staticmethod(input_with_reentry)
+    )
+    monkeypatch.setattr(
+        QtWidgets.QFileDialog,
+        "getSaveFileName",
+        staticmethod(lambda *a, **kw: (file_dialog_called.append(True), ("", ""))[1]),
+    )
+    window.export_cube()
+    assert not file_dialog_called
+    assert window.grid is None
+
+    # Case 2: follow_host() fires during QFileDialog in export_cube().
+    calc()
+    cube_out = tmp_path / "reentrant.cube"
+    monkeypatch.setattr(
+        QtWidgets.QInputDialog,
+        "getItem",
+        staticmethod(lambda *args, **kwargs: ("RDG (rdg)", True)),
+    )
+
+    def save_cube_with_reentry(*args, **kwargs):
+        context.current_molecule = Chem.MolFromSmiles("C")
+        window.follow_host()
+        return (str(cube_out), "")
+
+    monkeypatch.setattr(
+        QtWidgets.QFileDialog, "getSaveFileName", staticmethod(save_cube_with_reentry)
+    )
+    window.export_cube()
+    assert not cube_out.exists()
+    assert "cleared" in window.status.text()
+
+    # Case 3: follow_host() fires during QFileDialog in ScatterWindow.export_csv().
+    calc()
+    window.open_scatter()
+    csv_out = tmp_path / "reentrant.csv"
+
+    def save_csv_with_reentry(*args, **kwargs):
+        context.current_molecule = Chem.MolFromSmiles("C")
+        window.follow_host()
+        return (str(csv_out), "")
+
+    monkeypatch.setattr(
+        QtWidgets.QFileDialog, "getSaveFileName", staticmethod(save_csv_with_reentry)
+    )
+    window._scatter.export_csv()
+    assert not csv_out.exists()
+    window.close()
+
+
+def test_restore_validation_before_mutation_and_show_check_sync(context, qapp):
+    h2o_path = os.path.join(FOLDER, "h2o_631gd.wfn")
+    dimer_path = os.path.join(FOLDER, "water_dimer.wfn")
+    context.menus["Analysis/Wavefunction/NCI Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+
+    # Case 1: expected is None -> settings and widgets stay untouched.
+    orig_settings = dict(window.settings)
+    orig_spacing = window.spacing_spin.value()
+    orig_show = window.show_check.isChecked()
+    assert (
+        window.restore(h2o_path, {"grid_spacing": 0.42, "show_surface": False}) is False
+    )
+    assert window.settings == orig_settings
+    assert window.spacing_spin.value() == pytest.approx(orig_spacing)
+    assert window.show_check.isChecked() is orig_show
+
+    # Case 2: mismatched host molecule -> settings and widgets stay untouched.
+    assert window.load_file(dimer_path)
+    orig_settings = dict(window.settings)
+    orig_cmap = window.cmap_choice.currentData()
+    orig_iso = window.iso_spin.value()
+    orig_show = window.show_check.isChecked()
+    assert (
+        window.restore(
+            h2o_path,
+            {"colormap": "seismic", "isovalue": 1.25, "show_surface": False},
+        )
+        is False
+    )
+    assert window.settings == orig_settings
+    assert window.cmap_choice.currentData() == orig_cmap
+    assert window.iso_spin.value() == pytest.approx(orig_iso)
+    assert window.show_check.isChecked() is orig_show
+
+    # Case 3: valid restore updates show_check and ignores non-finite values.
+    assert window.restore(
+        dimer_path,
+        {
+            "show_surface": False,
+            "isovalue": 0.75,
+            "grid_spacing": float("nan"),
+        },
+    )
+    assert window.settings["show_surface"] is False
+    assert window.show_check.isChecked() is False
+    assert window.iso_spin.value() == pytest.approx(0.75)
+    assert window.spacing_spin.value() == pytest.approx(orig_spacing)
+    window.close()
+
+
+def test_grid_worker_uses_python_event_for_cancellation(qapp, monkeypatch):
+    from nci_analyzer import gui as gui_module
+    from nci_analyzer.wavefunction import read_wfn
+
+    wfn = read_wfn(os.path.join(FOLDER, "h2o_631gd.wfn"))
+    worker = gui_module._GridWorker(wfn, 0.5, 1.0)
+    captured = {}
+
+    def fake_compute_grid(*args, **kwargs):
+        captured["cancelled"] = kwargs.get("cancelled")
+
+    monkeypatch.setattr(gui_module.nci, "compute_grid", fake_compute_grid)
+    worker.run()
+    cb = captured["cancelled"]
+    assert cb is not None
+    assert cb == worker._cancel.is_set
+    assert not cb()
+    worker.requestInterruption()
+    assert cb()

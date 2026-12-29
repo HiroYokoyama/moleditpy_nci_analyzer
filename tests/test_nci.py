@@ -444,3 +444,84 @@ def test_numerical_regression_points_and_full_grid():
             exp_sl2_int, rel=1e-6
         ), fname
         assert float(g.rdg.min()) == pytest.approx(exp_rdg_min, rel=1e-6), fname
+
+
+def test_write_cube_ghost_atoms_and_ecp_charges(tmp_path):
+    from nci_analyzer.wavefunction import parse_wfx
+
+    wfx = """<Title>
+ghost test
+</Title>
+<Keywords>
+GTO
+</Keywords>
+<Number of Nuclei>
+2
+</Number of Nuclei>
+<Number of Primitives>
+2
+</Number of Primitives>
+<Number of Occupied Molecular Orbitals>
+1
+</Number of Occupied Molecular Orbitals>
+<Nuclear Names>
+H1
+C2
+</Nuclear Names>
+<Atomic Numbers>
+1
+0
+</Atomic Numbers>
+<Nuclear Charges>
+1.0
+0.0
+</Nuclear Charges>
+<Nuclear Cartesian Coordinates>
+0.0 0.0 0.0
+0.0 0.0 2.0
+</Nuclear Cartesian Coordinates>
+<Primitive Centers>
+1 2
+</Primitive Centers>
+<Primitive Types>
+1 1
+</Primitive Types>
+<Primitive Exponents>
+0.5 0.5
+</Primitive Exponents>
+<Molecular Orbital Occupation Numbers>
+2.0
+</Molecular Orbital Occupation Numbers>
+<Molecular Orbital Primitive Coefficients>
+<MO Number>
+1
+</MO Number>
+0.7 0.3
+</Molecular Orbital Primitive Coefficients>
+<Molecular Orbital Spin Types>
+Alpha and Beta
+</Molecular Orbital Spin Types>
+"""
+    wfn = parse_wfx(wfx)
+    grid = nci.compute_grid(wfn, spacing=1.0, margin=0.5)
+    out = tmp_path / "ghost.cube"
+    nci.write_cube(str(out), wfn, grid)
+    atom_lines = out.read_text(encoding="utf-8").splitlines()[6:8]
+    assert int(atom_lines[0].split()[0]) == 1
+    assert float(atom_lines[0].split()[1]) == pytest.approx(1.0)
+    assert int(atom_lines[1].split()[0]) == 0
+    assert float(atom_lines[1].split()[1]) == pytest.approx(0.0)
+
+    # ECP atom with positive effective charge (I: charge=7.0) keeps Z=53.
+    ecp_wfn = load("gaussian_hi_lanl2dz.wfx")
+    ecp_grid = nci.compute_grid(ecp_wfn, spacing=1.0, margin=0.5)
+    ecp_out = tmp_path / "ecp.cube"
+    nci.write_cube(str(ecp_out), ecp_wfn, ecp_grid)
+    ecp_atoms = [
+        (int(line.split()[0]), float(line.split()[1]))
+        for line in ecp_out.read_text(encoding="utf-8").splitlines()[
+            6 : 6 + len(ecp_wfn.symbols)
+        ]
+    ]
+    assert (53, pytest.approx(7.0)) in ecp_atoms
+    assert (1, pytest.approx(1.0)) in ecp_atoms

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
+import threading
 
 import numpy as np
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
@@ -102,24 +104,57 @@ def build_molecule(wfn):
 
     mol = Chem.RWMol()
     table = Chem.GetPeriodicTable()
-    for symbol in wfn.symbols:
-        lookup = "H" if symbol in ("D", "T") else symbol
-        try:
-            atomic_num = table.GetAtomicNumber(lookup)
-        except RuntimeError:
+    atomic_nums = []
+    for symbol, charge in zip(wfn.symbols, wfn.charges):
+        if float(charge) <= 0.0:
             atomic_num = 0
+        else:
+            lookup = "H" if symbol in ("D", "T") else symbol
+            try:
+                atomic_num = table.GetAtomicNumber(lookup)
+            except RuntimeError:
+                atomic_num = 0
+        atomic_nums.append(atomic_num)
         atom = Chem.Atom(atomic_num)
         atom.SetNoImplicit(True)
         mol.AddAtom(atom)
-    conf = Chem.Conformer(len(wfn.symbols))
-    for i, pos in enumerate(wfn.coords * BOHR_TO_ANGSTROM):
+    coords_ang = wfn.coords * BOHR_TO_ANGSTROM
+    conf = Chem.Conformer(len(atomic_nums))
+    for i, pos in enumerate(coords_ang):
         conf.SetAtomPosition(i, pos.tolist())
     mol.AddConformer(conf, assignId=True)
-    result = mol.GetMol()
-    try:
-        rdDetermineBonds.DetermineConnectivity(result)
-    except (ValueError, RuntimeError):
-        pass
+    real_indices = [i for i, z in enumerate(atomic_nums) if z > 0]
+    if len(real_indices) == len(atomic_nums):
+        result = mol.GetMol()
+        try:
+            rdDetermineBonds.DetermineConnectivity(result)
+        except (ValueError, RuntimeError):
+            pass
+    else:
+        # Keep ghost/dummy centers (Z=0) unbonded and prevent them from
+        # stealing connectivity from nearby real atoms.
+        if len(real_indices) >= 2:
+            real_rw = Chem.RWMol()
+            for idx in real_indices:
+                atom = Chem.Atom(atomic_nums[idx])
+                atom.SetNoImplicit(True)
+                real_rw.AddAtom(atom)
+            real_conf = Chem.Conformer(len(real_indices))
+            for sub_i, idx in enumerate(real_indices):
+                real_conf.SetAtomPosition(sub_i, coords_ang[idx].tolist())
+            real_rw.AddConformer(real_conf, assignId=True)
+            real_mol = real_rw.GetMol()
+            try:
+                rdDetermineBonds.DetermineConnectivity(real_mol)
+            except (ValueError, RuntimeError):
+                pass
+            for bond in real_mol.GetBonds():
+                mol.AddBond(
+                    real_indices[bond.GetBeginAtomIdx()],
+                    real_indices[bond.GetEndAtomIdx()],
+                    bond.GetBondType(),
+                )
+        result = mol.GetMol()
     result.UpdatePropertyCache(strict=False)
     Chem.FastFindRings(result)
     return result
@@ -165,6 +200,14 @@ class _GridWorker(QThread):
         self.wfn = wfn
         self.spacing = spacing
         self.margin = margin
+        self._cancel = threading.Event()
+
+    def cancel(self):
+        self._cancel.set()
+        super().requestInterruption()
+
+    def requestInterruption(self):
+        self.cancel()
 
     def run(self):
         try:
@@ -172,8 +215,10 @@ class _GridWorker(QThread):
                 self.wfn,
                 spacing=self.spacing,
                 margin=self.margin,
-                progress=lambda msg, frac: self.progressed.emit(msg, frac),
-                cancelled=self.isInterruptionRequested,
+                progress=lambda msg, frac: (
+                    None if self._cancel.is_set() else self.progressed.emit(msg, frac)
+                ),
+                cancelled=self._cancel.is_set,
             )
         except (
             RuntimeError,
@@ -182,9 +227,10 @@ class _GridWorker(QThread):
             MemoryError,
             np.linalg.LinAlgError,
         ) as exc:
-            self.failed.emit(str(exc))
+            if not self._cancel.is_set():
+                self.failed.emit(str(exc))
             return
-        if not self.isInterruptionRequested() and grid is not None:
+        if not self._cancel.is_set() and grid is not None:
             self.finished_grid.emit(grid)
 
 
@@ -783,7 +829,8 @@ class NciDialog(QDialog):
         self._scatter.activateWindow()
 
     def export_cube(self):
-        if self.grid is None or self.wfn is None:
+        grid, wfn = self.grid, self.wfn
+        if grid is None or wfn is None:
             return
         choices = [
             "RDG (rdg)",
@@ -798,7 +845,7 @@ class NciDialog(QDialog):
             0,
             False,
         )
-        if not ok:
+        if not ok or self.grid is not grid or self.wfn is not wfn:
             return
         if "sign_lambda2_rho" in choice:
             field, rho_cutoff = "sign_lambda2_rho", None
@@ -815,12 +862,10 @@ class NciDialog(QDialog):
             default_path,
             "Gaussian Cube Files (*.cube *.cub);;All Files (*)",
         )
-        if not path:
+        if not path or self.grid is not grid or self.wfn is not wfn:
             return
         try:
-            nci.write_cube(
-                path, self.wfn, self.grid, field=field, rho_cutoff=rho_cutoff
-            )
+            nci.write_cube(path, wfn, grid, field=field, rho_cutoff=rho_cutoff)
         except (OSError, ValueError) as exc:
             QMessageBox.critical(
                 self, "NCI Analyzer", f"Could not export cube file:\n{exc}"
@@ -858,41 +903,48 @@ class NciDialog(QDialog):
         }
 
     def restore(self, path, options=None):
-        self._stop_worker()
+        expected = self.context.current_molecule
+        if expected is None:
+            return False
+        if not self.load_file(path, expected=expected):
+            return False
         if isinstance(options, dict):
             self.settings = settings.sanitize({**self.settings, **options})
+            spin_bindings = (
+                (self.spacing_spin, "grid_spacing"),
+                (self.margin_spin, "grid_margin"),
+                (self.iso_spin, "isovalue"),
+                (self.cutoff_spin, "rho_cutoff"),
+                (self.cmin_spin, "color_min"),
+                (self.cmax_spin, "color_max"),
+                (self.opacity_spin, "opacity"),
+            )
             widgets = (
-                self.spacing_spin,
-                self.margin_spin,
-                self.iso_spin,
-                self.cutoff_spin,
-                self.cmin_spin,
-                self.cmax_spin,
+                *(spin for spin, _ in spin_bindings),
+                self.show_check,
                 self.cmap_choice,
-                self.opacity_spin,
                 self.smooth_check,
             )
             for widget in widgets:
                 widget.blockSignals(True)
             try:
-                self.spacing_spin.setValue(self.settings["grid_spacing"])
-                self.margin_spin.setValue(self.settings["grid_margin"])
-                self.iso_spin.setValue(self.settings["isovalue"])
-                self.cutoff_spin.setValue(self.settings["rho_cutoff"])
-                self.cmin_spin.setValue(self.settings["color_min"])
-                self.cmax_spin.setValue(self.settings["color_max"])
+                for spin, key in spin_bindings:
+                    val = self.settings[key]
+                    if (
+                        isinstance(val, (int, float))
+                        and not isinstance(val, bool)
+                        and math.isfinite(val)
+                    ):
+                        spin.setValue(float(val))
+                self.show_check.setChecked(bool(self.settings["show_surface"]))
                 self.cmap_choice.setCurrentIndex(
                     max(0, self.cmap_choice.findData(self.settings["colormap"]))
                 )
-                self.opacity_spin.setValue(self.settings["opacity"])
-                self.smooth_check.setChecked(self.settings["smooth"])
+                self.smooth_check.setChecked(bool(self.settings["smooth"]))
             finally:
                 for widget in widgets:
                     widget.blockSignals(False)
-        expected = self.context.current_molecule
-        if expected is None:
-            return False
-        return self.load_file(path, expected=expected)
+        return True
 
     def reject(self):
         if self._closing:
