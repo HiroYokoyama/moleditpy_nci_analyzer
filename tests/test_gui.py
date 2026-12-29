@@ -816,3 +816,74 @@ def test_grid_worker_uses_python_event_for_cancellation(qapp, monkeypatch):
     assert not cb()
     worker.requestInterruption()
     assert cb()
+
+
+def test_cancel_updates_status_and_names_the_results_still_shown(context, qapp):
+    context.menus["Analysis/Wavefunction/NCI Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file(os.path.join(FOLDER, "water_dimer.wfn"))
+
+    window.spacing_spin.setValue(0.10)
+    window.start_calculation()
+    window.cancel_button.click()
+    qapp.processEvents()
+    assert window._worker is None
+    assert window.status.text() == "Calculation cancelled."
+
+    window.spacing_spin.setValue(0.50)
+    window.margin_spin.setValue(1.0)
+    window.start_calculation()
+    assert window._worker.wait(30000)
+    qapp.processEvents()
+    grid = window.grid
+    assert grid is not None
+
+    # An earlier grid stays on display, so the message must say which one.
+    window.spacing_spin.setValue(0.10)
+    window.start_calculation()
+    window.cancel_button.click()
+    qapp.processEvents()
+    assert window.grid is grid
+    assert "cancelled" in window.status.text()
+    assert "spacing 0.50 bohr" in window.status.text()
+    window.close()
+
+
+def test_reload_of_rewritten_file_keeps_document_with_same_geometry(
+    context, qapp, tmp_path
+):
+    import shutil
+
+    path = tmp_path / "mol.wfn"
+    shutil.copy(os.path.join(FOLDER, "h2o_631gd.wfn"), path)
+    context.menus["Analysis/Wavefunction/NCI Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    host = MagicMock()
+    context.get_main_window = lambda: host
+    assert window.load_file(str(path))
+    clear_all = host.edit_actions_manager.clear_all
+    clear_all.reset_mock()
+    window.spacing_spin.setValue(0.45)
+    window.margin_spin.setValue(1.0)
+    shown = context.current_molecule
+
+    # Same nuclei, new file: the open document stays as it is.
+    os.utime(path, ns=(1, 1))
+    old_wfn = window.wfn
+    window.start_calculation()
+    assert window._worker.wait(30000)
+    qapp.processEvents()
+    assert window.wfn is not old_wfn
+    assert window.grid is not None
+    clear_all.assert_not_called()
+    assert context.current_molecule is shown
+
+    # Other nuclei: the file is opened as a new document.
+    shutil.copy(os.path.join(FOLDER, "water_dimer.wfn"), path)
+    os.utime(path, ns=(2, 2))
+    window.start_calculation()
+    assert window._worker.wait(30000)
+    qapp.processEvents()
+    clear_all.assert_called_once()
+    assert context.current_molecule.GetNumAtoms() == 6
+    window.close()

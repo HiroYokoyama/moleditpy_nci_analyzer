@@ -304,7 +304,7 @@ class NciDialog(QDialog):
         self.cancel_button = QPushButton("Cancel")
         self.cancel_button.setAutoDefault(False)
         self.cancel_button.setEnabled(False)
-        self.cancel_button.clicked.connect(self._stop_worker)
+        self.cancel_button.clicked.connect(self._cancel_calculation)
         calc_row.addWidget(self.cancel_button)
         grid_form.addRow(calc_row)
         layout.addWidget(grid_box)
@@ -479,7 +479,7 @@ class NciDialog(QDialog):
             self.opening = False
         return True
 
-    def load_file(self, path, expected=None):
+    def load_file(self, path, expected=None, reload=False):
         self._stop_worker()
         # Stamp before reading: if the file changes while it is being read,
         # the next Calculate sees a mismatch and reloads instead of reusing.
@@ -491,6 +491,9 @@ class NciDialog(QDialog):
                 self, "NCI Analyzer", f"Could not read wavefunction:\n{exc}"
             )
             return False
+        if reload and same_geometry(build_molecule(wfn), self.context.current_molecule):
+            # Same nuclei: keep the document (2D drawing, project path) open.
+            expected = self.context.current_molecule
         if expected is None and not self._prepare_host_for_new_file():
             return False
         if expected is not None and not same_geometry(build_molecule(wfn), expected):
@@ -639,7 +642,7 @@ class NciDialog(QDialog):
         if (
             self.path
             and _file_stamp(self.path) != self._file_stamp
-            and not self.load_file(self.path)
+            and not self.load_file(self.path, reload=True)
         ):
             # The file on disk no longer matches the loaded wavefunction,
             # so the old grid must not stay exportable as if current.
@@ -741,6 +744,18 @@ class NciDialog(QDialog):
         self.open_button.setEnabled(True)
         self.calc_button.setEnabled(self.wfn is not None)
         self.cancel_button.setEnabled(False)
+
+    def _cancel_calculation(self):
+        if self._worker is None:
+            return
+        self._stop_worker()
+        text = "Calculation cancelled."
+        if self.grid is not None:
+            text += (
+                f" Still showing the previous grid "
+                f"(spacing {self.grid.spacing:.2f} bohr)."
+            )
+        self.status.setText(text)
 
     def _stop_worker(self):
         worker = self._worker
