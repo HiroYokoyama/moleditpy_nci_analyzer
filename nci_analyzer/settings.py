@@ -21,11 +21,6 @@ COLORMAPS = {
     "viridis": "Viridis",
 }
 
-MOLECULE_MODES = {
-    "host": "As in MoleditPy",
-    "translucent": "Translucent",
-}
-
 DEFAULTS = {
     "grid_spacing": 0.20,
     "grid_margin": 3.0,
@@ -37,8 +32,6 @@ DEFAULTS = {
     "colormap": "jet",
     "opacity": 0.85,
     "smooth": True,
-    "molecule": "host",
-    "molecule_opacity": 0.35,
     "scatter_x_min": -0.05,
     "scatter_x_max": 0.05,
     "scatter_y_max": 2.0,
@@ -53,7 +46,6 @@ _BOUNDS = {
     "color_min": (-0.50, 0.50),
     "color_max": (-0.50, 0.50),
     "opacity": (0.05, 1.0),
-    "molecule_opacity": (0.05, 1.0),
     "scatter_x_min": (-0.50, 0.50),
     "scatter_x_max": (-0.50, 0.50),
     "scatter_y_max": (0.2, 10.0),
@@ -62,7 +54,6 @@ _BOUNDS = {
 
 _CHOICES = {
     "colormap": COLORMAPS,
-    "molecule": MOLECULE_MODES,
 }
 
 
@@ -100,7 +91,9 @@ def sanitize(raw):
     return clean
 
 
-def load_settings(path=SETTINGS_FILE):
+def load_settings(path=None):
+    if path is None:
+        path = SETTINGS_FILE
     try:
         with open(path, encoding="utf-8") as handle:
             return sanitize(json.load(handle))
@@ -108,7 +101,9 @@ def load_settings(path=SETTINGS_FILE):
         return dict(DEFAULTS)
 
 
-def save_settings(values, path=SETTINGS_FILE):
+def save_settings(values, path=None):
+    if path is None:
+        path = SETTINGS_FILE
     try:
         with open(path, "w", encoding="utf-8") as handle:
             json.dump(sanitize(values), handle, indent=2)

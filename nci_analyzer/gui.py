@@ -52,6 +52,7 @@ _SURFACE_KEYS = frozenset(
 _SCATTER_KEYS = frozenset(
     {
         "isovalue",
+        "rho_cutoff",
         "color_min",
         "color_max",
         "colormap",
@@ -86,6 +87,14 @@ def discard(window):
         pass
 
 
+def _format_missing_cores(wfn, missing):
+    """Short human-readable list of atoms missing ECP core density."""
+    names = [f"{wfn.symbols[i] or '?'}{i + 1}" for i in missing]
+    if len(names) > 4:
+        return ", ".join(names[:4]) + f" (+{len(names) - 4} more)"
+    return ", ".join(names)
+
+
 def build_molecule(wfn):
     """Build an RDKit 3D molecule from *wfn* with distance-based bonds."""
     from rdkit import Chem
@@ -94,8 +103,9 @@ def build_molecule(wfn):
     mol = Chem.RWMol()
     table = Chem.GetPeriodicTable()
     for symbol in wfn.symbols:
+        lookup = "H" if symbol in ("D", "T") else symbol
         try:
-            atomic_num = table.GetAtomicNumber(symbol)
+            atomic_num = table.GetAtomicNumber(lookup)
         except RuntimeError:
             atomic_num = 0
         mol.AddAtom(Chem.Atom(atomic_num))
@@ -185,6 +195,7 @@ class NciDialog(QDialog):
         self._file_stamp = None
         self._grid_file_stamp = None
         self.opening = False
+        self._closing = False
 
         self.timer = QTimer(self)
         self.timer.setInterval(250)
@@ -435,13 +446,34 @@ class NciDialog(QDialog):
         self.calc_button.setEnabled(True)
         self.scatter_button.setEnabled(False)
         self.cube_button.setEnabled(False)
-        self.file_label.setText(
-            f"{os.path.basename(path)} ({len(wfn.symbols)} atoms, "
-            f"{wfn.electrons:g} electrons)"
-        )
+        core_e = wfn.all_electrons - wfn.electrons
+        if len(wfn.core_exponents) > 0 and abs(core_e) > 1e-6:
+            e_text = f"{wfn.all_electrons:g} electrons ({core_e:g} core)"
+        else:
+            e_text = f"{wfn.all_electrons:g} electrons"
+        missing = wfn.missing_cores()
+        if missing:
+            names = _format_missing_cores(wfn, missing)
+            self.file_label.setText(
+                f"{os.path.basename(path)} ({len(wfn.symbols)} atoms, "
+                f"{e_text}; missing ECP core: {names})"
+            )
+        else:
+            self.file_label.setText(
+                f"{os.path.basename(path)} ({len(wfn.symbols)} atoms, {e_text})"
+            )
         self.file_label.setToolTip(path)
         self.show_molecule(expected)
-        self.status.setText("Press Calculate NCI Grid to compute RDG and sign(λ₂)ρ.")
+        if missing:
+            names = _format_missing_cores(wfn, missing)
+            self.status.setText(
+                f"Warning: missing ECP core density on {names} (no EDF); "
+                "density near those atoms may be inaccurate."
+            )
+        else:
+            self.status.setText(
+                "Press Calculate NCI Grid to compute RDG and sign(λ₂)ρ."
+            )
         return True
 
     def show_molecule(self, present=None):
@@ -508,6 +540,7 @@ class NciDialog(QDialog):
             self.clear_overlay()
             self.close_scatter()
             self.wfn = None
+            self.path = None
             self.grid = None
             self._grid_margin = None
             self._file_stamp = None
@@ -656,15 +689,19 @@ class NciDialog(QDialog):
                 worker.deleteLater()
             else:
                 worker.setParent(None)
-                self._abandoned_workers.append(worker)
-                worker.finished.connect(
-                    lambda w=worker: (
-                        self._abandoned_workers.remove(w)
-                        if w in self._abandoned_workers
-                        else None,
-                        w.deleteLater(),
-                    )
-                )
+                abandoned = self._abandoned_workers
+                abandoned.append(worker)
+
+                def _release(w=worker, pool=abandoned):
+                    try:
+                        pool.remove(w)
+                    except ValueError:
+                        pass
+                    w.deleteLater()
+
+                worker.finished.connect(_release)
+                if not worker.isRunning():
+                    _release()
             self.progress.setVisible(False)
             self.open_button.setEnabled(True)
             self.calc_button.setEnabled(self.wfn is not None)
@@ -728,7 +765,11 @@ class NciDialog(QDialog):
     def export_cube(self):
         if self.grid is None or self.wfn is None:
             return
-        choices = ["RDG (rdg)", "sign(λ₂)ρ (sign_lambda2_rho)"]
+        choices = [
+            "RDG (rdg)",
+            "RDG unmasked (rdg_raw)",
+            "sign(λ₂)ρ (sign_lambda2_rho)",
+        ]
         choice, ok = QInputDialog.getItem(
             self,
             "Export Gaussian Cube",
@@ -739,7 +780,12 @@ class NciDialog(QDialog):
         )
         if not ok:
             return
-        field = "sign_lambda2_rho" if "sign_lambda2_rho" in choice else "rdg"
+        if "sign_lambda2_rho" in choice:
+            field, rho_cutoff = "sign_lambda2_rho", None
+        elif "unmasked" in choice or "rdg_raw" in choice:
+            field, rho_cutoff = "rdg", None
+        else:
+            field, rho_cutoff = "rdg", self.settings["rho_cutoff"]
         stem = os.path.splitext(os.path.basename(self.path))[0] if self.path else "nci"
         default_dir = os.path.dirname(self.path) if self.path else ""
         default_path = os.path.join(default_dir, f"{stem}_{field}.cube")
@@ -752,7 +798,9 @@ class NciDialog(QDialog):
         if not path:
             return
         try:
-            nci.write_cube(path, self.wfn, self.grid, field=field)
+            nci.write_cube(
+                path, self.wfn, self.grid, field=field, rho_cutoff=rho_cutoff
+            )
         except (OSError, ValueError) as exc:
             QMessageBox.critical(
                 self, "NCI Analyzer", f"Could not export cube file:\n{exc}"
@@ -762,8 +810,11 @@ class NciDialog(QDialog):
 
     def close_scatter(self):
         if self._scatter is not None:
-            self._scatter.grid = None
-            self._scatter.close()
+            try:
+                self._scatter.grid = None
+                self._scatter.close()
+            except RuntimeError:
+                self._scatter = None
 
     def state_for_project(self):
         if not self.path or not self.is_shown():
@@ -821,9 +872,19 @@ class NciDialog(QDialog):
         expected = self.context.current_molecule
         self.load_file(path, expected=expected)
 
+    def reject(self):
+        if self._closing:
+            super().reject()
+        else:
+            self.close()
+
     def closeEvent(self, event):
-        self._stop_worker()
-        self.close_scatter()
-        self.timer.stop()
-        self.clear_overlay()
-        super().closeEvent(event)
+        self._closing = True
+        try:
+            self._stop_worker()
+            self.close_scatter()
+            self.timer.stop()
+            self.clear_overlay()
+            super().closeEvent(event)
+        finally:
+            self._closing = False

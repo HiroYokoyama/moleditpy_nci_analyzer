@@ -226,6 +226,21 @@ def test_validate_wavefunction_rejects_unphysical_values():
     assert nci.validate_wavefunction(good) is good
 
 
+def test_validate_wavefunction_rejects_empty_structures():
+    from nci_analyzer.wavefunction import Wavefunction, WfnError
+
+    no_atoms = Wavefunction([], np.zeros((0, 3)), [], [], [], [], np.zeros((0, 0)), [])
+    no_prims = Wavefunction(
+        ["H"], [[0.0, 0.0, 0.0]], [1.0], [], [], [], np.zeros((1, 0)), [1.0]
+    )
+    no_mos = Wavefunction(
+        ["H"], [[0.0, 0.0, 0.0]], [1.0], [0], [1], [0.5], np.zeros((0, 1)), []
+    )
+    for bad in (no_atoms, no_prims, no_mos):
+        with pytest.raises(WfnError):
+            nci.validate_wavefunction(bad)
+
+
 def test_validate_wavefunction_rejects_unphysical_core_density():
     import numpy as np
 
@@ -290,6 +305,68 @@ def test_write_cube_rdg_and_sign_lambda2_rho(tmp_path):
 
     with pytest.raises(ValueError):
         nci.write_cube(str(tmp_path / "bad.cube"), wfn, grid, field="unknown")
+
+
+def test_write_cube_negative_three_digit_exponent_and_rho_cutoff(tmp_path):
+    wfn = load("h2o_631gd.wfn")
+    grid = nci.compute_grid(wfn, spacing=0.5, margin=1.0)
+    nx, ny, nz = grid.shape
+
+    # Negative values with 3-digit exponents (-1.23456E-120) must never fuse
+    # into the preceding token (14-char field guarantees leading whitespace).
+    tiny_sl2 = np.full_like(grid.sign_lambda2_rho, -1.23456e-120)
+    tiny_grid = nci.NciGrid(
+        origin=grid.origin,
+        spacing=grid.spacing,
+        rho=grid.rho,
+        rdg=grid.rdg,
+        sign_lambda2_rho=tiny_sl2,
+    )
+    out_tiny = tmp_path / "tiny.cube"
+    nci.write_cube(str(out_tiny), wfn, tiny_grid, field="sign_lambda2_rho")
+    lines = out_tiny.read_text(encoding="utf-8").splitlines()
+    data_lines = lines[6 + len(wfn.symbols) :]
+    tokens = [tok for line in data_lines for tok in line.split()]
+    assert len(tokens) == grid.n_points
+    parsed = np.array([float(tok) for tok in tokens])
+    assert np.allclose(parsed, -1.23456e-120, rtol=1e-4, atol=0.0)
+
+    # Optional rho_cutoff masks rho > rho_cutoff with RDG_MASK_VALUE for RDG.
+    cutoff = 0.05
+    assert (grid.rho > cutoff).any() and (grid.rho <= cutoff).any()
+    out_masked = tmp_path / "masked_rdg.cube"
+    nci.write_cube(str(out_masked), wfn, grid, field="rdg", rho_cutoff=cutoff)
+    m_lines = out_masked.read_text(encoding="utf-8").splitlines()
+    m_data = np.array(
+        [float(tok) for line in m_lines[6 + len(wfn.symbols) :] for tok in line.split()]
+    ).reshape(nx, ny, nz)
+    expected = np.where(grid.rho <= cutoff, grid.rdg, nci.RDG_MASK_VALUE)
+    assert np.allclose(m_data, expected, rtol=1e-4, atol=1e-5)
+
+    for bad_cutoff in (-0.01, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            nci.write_cube(
+                str(tmp_path / "bad_cutoff.cube"),
+                wfn,
+                grid,
+                field="rdg",
+                rho_cutoff=bad_cutoff,
+            )
+
+
+def test_isosurface_taubin_smoothing_preserves_volume():
+    pytest.importorskip("pyvista")
+    from nci_analyzer.wavefunction import BOHR_TO_ANGSTROM
+
+    wfn = load("water_dimer.wfn")
+    grid = nci.compute_grid(wfn, spacing=0.22, margin=1.5)
+    mesh = nci.isosurface_mesh(grid, isovalue=0.5, rho_cutoff=0.05, smooth=True)
+    assert mesh is not None and mesh.n_points > 0
+    pts_bohr = np.asarray(mesh.points, dtype=float) / BOHR_TO_ANGSTROM
+    _, true_rdg, _ = nci.evaluate_points(wfn, pts_bohr)
+    # Volume-preserving Taubin smoothing keeps vertices near the 0.50 isosurface
+    # (Laplacian smoothing previously shrank the median RDG down to ~0.40).
+    assert 0.45 <= float(np.median(true_rdg)) <= 0.55
 
 
 def test_numerical_regression_points_and_full_grid():

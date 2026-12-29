@@ -102,6 +102,14 @@ class FakeContext:
         pass
 
 
+@pytest.fixture(autouse=True)
+def _isolate_settings(tmp_path, monkeypatch):
+    """Keep GUI tests from reading or mutating nci_analyzer/settings.json."""
+    from nci_analyzer import settings
+
+    monkeypatch.setattr(settings, "SETTINGS_FILE", str(tmp_path / "settings.json"))
+
+
 @pytest.fixture
 def context(qapp):
     ctx = FakeContext()
@@ -402,4 +410,150 @@ def test_external_change_reload_failure_clears_stale_results(
     assert not window.scatter_button.isEnabled()
     assert not window.cube_button.isEnabled()
     assert "previous NCI results cleared" in window.status.text()
+    window.close()
+
+
+def test_build_molecule_maps_deuterium_and_tritium_to_hydrogen():
+    from nci_analyzer import gui as gui_module
+    from nci_analyzer.wavefunction import Wavefunction
+
+    wfn = Wavefunction(
+        ["D", "T", "O"],
+        [[0.0, 0.0, 0.0], [0.0, 1.4, 0.0], [1.4, 0.0, 0.0]],
+        [1.0, 1.0, 8.0],
+        [0],
+        [1],
+        [0.5],
+        [[1.0]],
+        [2.0],
+    )
+    mol = gui_module.build_molecule(wfn)
+    assert [a.GetAtomicNum() for a in mol.GetAtoms()] == [1, 1, 8]
+
+
+def test_file_label_shows_edf_electrons_and_missing_core_warning(context, qapp):
+    context.menus["Analysis/Wavefunction/NCI Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+
+    # ECP + EDF fixture reports total electrons (including core) and core count.
+    assert window.load_file(os.path.join(FOLDER, "gaussian_hi_lanl2dz.wfx"))
+    assert "54 electrons (46 core)" in window.file_label.text()
+    assert "missing ECP core" not in window.file_label.text()
+
+    # Without EDF core density, missing_cores() warning is surfaced.
+    from nci_analyzer.wavefunction import read_wfn
+
+    wfn_no_edf = read_wfn(os.path.join(FOLDER, "gaussian_hi_lanl2dz.wfx"))
+    import numpy as np
+
+    wfn_no_edf.core_centers = np.zeros(0, dtype=int)
+    wfn_no_edf.core_exponents = np.zeros(0)
+    wfn_no_edf.core_coefficients = np.zeros(0)
+    assert wfn_no_edf.missing_cores()
+
+    from unittest.mock import patch
+
+    with patch("nci_analyzer.gui.read_wfn", return_value=wfn_no_edf):
+        assert window.load_file(os.path.join(FOLDER, "gaussian_hi_lanl2dz.wfx"))
+    assert "missing ECP core" in window.file_label.text()
+    assert "Warning: missing ECP core density" in window.status.text()
+    window.close()
+
+
+def test_follow_host_clears_path_for_autoload_and_reject_cleans_up(context, qapp):
+    wfn_path = os.path.join(FOLDER, "water_dimer.wfn")
+    context.menus["Analysis/Wavefunction/NCI Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file(wfn_path)
+
+    # Host switches molecule: follow_host must clear path so reopen auto-loads.
+    context.current_molecule = Chem.MolFromSmiles("C")
+    window.follow_host()
+    assert window.path is None
+    assert window.file_label.text() == "No file opened."
+
+    # Reopening via menu with host pointing at a .wfn auto-loads it again.
+    context.project = wfn_path
+    context.menus["Analysis/Wavefunction/NCI Analyzer..."]()
+    assert window.path == wfn_path
+
+    # Calculate and verify reject() (Escape key) triggers closeEvent cleanup.
+    window.spacing_spin.setValue(0.35)
+    window.margin_spin.setValue(1.5)
+    window.start_calculation()
+    assert window._worker.wait(30000)
+    qapp.processEvents()
+    assert "nci_surface" in context.plotter.actors
+
+    window.reject()
+    assert not window.isVisible()
+    assert "nci_surface" not in context.plotter.actors
+
+
+def test_scatter_respects_rho_cutoff_and_default_export_paths(
+    context, qapp, tmp_path, monkeypatch
+):
+    wfn_path = os.path.join(FOLDER, "water_dimer.wfn")
+    context.menus["Analysis/Wavefunction/NCI Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file(wfn_path)
+    window.spacing_spin.setValue(0.35)
+    window.margin_spin.setValue(1.5)
+    window.start_calculation()
+    assert window._worker.wait(30000)
+    qapp.processEvents()
+
+    # Tighten rho_cutoff so fewer points remain than unmasked scatter_x_range.
+    window.open_scatter()
+    window._scatter.x_min.setValue(-0.10)
+    window._scatter.x_max.setValue(0.10)
+    window.cutoff_spin.setValue(0.020)
+    qapp.processEvents()
+    assert window._scatter.options["rho_cutoff"] == pytest.approx(0.020)
+
+    # Export CSV and verify both default save path and rho_cutoff filtering.
+    csv_out = tmp_path / "scatter.csv"
+    seen_defaults = []
+
+    def fake_save(_parent, _title, default_path, _filt):
+        seen_defaults.append(default_path)
+        if default_path.endswith(".csv"):
+            return str(csv_out), ""
+        return "", ""
+
+    monkeypatch.setattr(
+        QtWidgets.QFileDialog, "getSaveFileName", staticmethod(fake_save)
+    )
+    window._scatter.export_csv()
+    window._scatter.save_image()
+
+    assert seen_defaults[0] == os.path.join(
+        os.path.dirname(wfn_path), "water_dimer_scatter.csv"
+    )
+    assert seen_defaults[1] == os.path.join(
+        os.path.dirname(wfn_path), "water_dimer_scatter.png"
+    )
+    rows = [
+        line.split(",")
+        for line in csv_out.read_text(encoding="utf-8").splitlines()
+        if line and not line.startswith("#") and not line.startswith("sign_")
+    ]
+    assert rows
+    assert all(abs(float(r[0])) <= 0.020 + 1e-8 for r in rows)
+    window.close()
+
+
+def test_stop_worker_race_when_finished_after_wait_timeout(context, qapp):
+    context.menus["Analysis/Wavefunction/NCI Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+
+    fake_worker = MagicMock()
+    fake_worker.wait.return_value = False
+    fake_worker.isRunning.return_value = False
+    window._worker = fake_worker
+
+    window._stop_worker()
+    assert window._worker is None
+    assert fake_worker not in window._abandoned_workers
+    fake_worker.deleteLater.assert_called()
     window.close()
