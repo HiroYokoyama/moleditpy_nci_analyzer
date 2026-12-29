@@ -5,7 +5,7 @@ import ntpath
 import os
 
 PLUGIN_NAME = "NCI Analyzer"
-PLUGIN_VERSION = "0.1.3"
+PLUGIN_VERSION = "0.1.4"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Non-covalent interaction (NCI / RDG) analysis of wavefunction files (.wfn, .wfx): "
@@ -101,6 +101,8 @@ def initialize(context):
         QTimer.singleShot(0, lambda: reopen(path, state.get("options")))
 
     def reopen(path, options):
+        if context.current_molecule is None:
+            return
         found = _find_file(path, context.get_current_file())
         if found is None:
             context.show_status_message(

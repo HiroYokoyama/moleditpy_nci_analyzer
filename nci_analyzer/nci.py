@@ -49,6 +49,12 @@ def validate_wavefunction(wfn):
     Kept outside the canonical wavefunction.py, which is shared verbatim
     across plugins; call right after loading.
     """
+    if len(wfn.coords) == 0:
+        raise WfnError("The file contains no atoms.")
+    if len(wfn.exponents) == 0:
+        raise WfnError("The file contains no primitive basis functions.")
+    if len(wfn.occupations) == 0:
+        raise WfnError("The file contains no molecular orbitals.")
     for name, values in (
         ("coordinates", wfn.coords),
         ("charges", wfn.charges),
@@ -264,14 +270,17 @@ def isosurface_mesh(grid, isovalue=0.5, rho_cutoff=0.05, smooth=True):
     if surf.n_points == 0 or surf.n_cells == 0:
         return None
     if smooth:
-        surf = surf.smooth(n_iter=15, relaxation_factor=0.1)
+        surf = surf.smooth_taubin(n_iter=15, pass_band=0.1)
     return surf
 
 
-def write_cube(path, wfn, grid, field="rdg"):
+def write_cube(path, wfn, grid, field="rdg", rho_cutoff=None):
     """Export *grid* (*field*: 'rdg' or 'sign_lambda2_rho') in Gaussian .cube format.
 
     Coordinates, origin, and voxel step vectors are written in Bohr.
+    When *field* is ``'rdg'`` and *rho_cutoff* is provided, points with
+    ``rho > rho_cutoff`` are masked with ``RDG_MASK_VALUE`` to match the
+    3D isosurface.
     """
     fields = {
         "rdg": grid.rdg,
@@ -282,6 +291,12 @@ def write_cube(path, wfn, grid, field="rdg"):
             f"Unknown cube field {field!r}; expected one of {tuple(fields)}."
         )
     values = fields[field]
+    cutoff = None
+    if field == "rdg" and rho_cutoff is not None:
+        cutoff = float(rho_cutoff)
+        if not math.isfinite(cutoff) or cutoff < 0.0:
+            raise ValueError("rho_cutoff must be finite and non-negative.")
+        values = np.where(grid.rho <= cutoff, values, RDG_MASK_VALUE)
     nx, ny, nz = grid.shape
     ox, oy, oz = (float(v) for v in grid.origin)
     step = float(grid.spacing)
@@ -289,7 +304,10 @@ def write_cube(path, wfn, grid, field="rdg"):
 
     with open(path, "w", encoding="utf-8", newline="\n") as handle:
         handle.write(f"NCI Analyzer v{PLUGIN_VERSION} - {field}\n")
-        handle.write(f"Grid: {nx} x {ny} x {nz}, spacing {step:.6f} bohr\n")
+        grid_comment = f"Grid: {nx} x {ny} x {nz}, spacing {step:.6f} bohr"
+        if cutoff is not None:
+            grid_comment += f", rho_cutoff {cutoff:.6f}"
+        handle.write(grid_comment + "\n")
         handle.write(f"{n_atoms:5d}{ox:12.6f}{oy:12.6f}{oz:12.6f}\n")
         handle.write(f"{nx:5d}{step:12.6f}{0.0:12.6f}{0.0:12.6f}\n")
         handle.write(f"{ny:5d}{0.0:12.6f}{step:12.6f}{0.0:12.6f}\n")
@@ -305,4 +323,4 @@ def write_cube(path, wfn, grid, field="rdg"):
                 row = values[ix, iy]
                 for iz in range(0, nz, 6):
                     chunk = row[iz : iz + 6]
-                    handle.write("".join(f"{float(v):13.5E}" for v in chunk) + "\n")
+                    handle.write("".join(f"{float(v):14.5E}" for v in chunk) + "\n")

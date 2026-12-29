@@ -64,4 +64,4 @@ jobs:
           echo
           echo "Open a 'Request Plugin Registration / Update' issue with the release URL:"
           echo "  https://github.com/HiroYokoyama/moleditpy-plugins/issues/new/choose"
-          echo "  asset: qtaim_analyzer_$VERSION.zip"
+          echo "  asset: nci_analyzer_$VERSION.zip"

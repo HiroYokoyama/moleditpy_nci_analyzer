@@ -26,8 +26,12 @@ TYPE_POWERS = (
 )
 
 #: Fortran leaves out the letter of an exponent with three digits: 0.123-100.
-_REAL = re.compile(r"[-+]?\d*\.\d+(?:[DdEe][-+]?\d+|[-+]\d{3}(?![\d.]))?")
-_CHARGE = re.compile(r"[-+]?(?:\d*\.\d+|\d+)(?:[DdEe][-+]?\d+|[-+]\d{3}(?![\d.]))?")
+_REAL = re.compile(
+    r"[-+]?(?:\d+\.\d*|\.\d+)(?:[DdEe][-+]?\d+|[-+]\d{3}(?![\d.]))?"
+)
+_CHARGE = re.compile(
+    r"[-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[DdEe][-+]?\d+|[-+]\d{3}(?![\d.]))?"
+)
 _NO_LETTER = re.compile(r"(?<=[\d.])(?=[-+]\d{3}$)")
 _HEADER = re.compile(
     r"(\d+)\s+MOL(?:ECULAR)?\s+ORBITALS?\s+(\d+)\s+PRIMITIVES?\s+(\d+)\s+NUCLEI",
@@ -67,11 +71,22 @@ _ELEMENT_NAMES = {
     "rhodium": "Rh", "palladium": "Pd", "silver": "Ag", "cadmium": "Cd",
     "indium": "In", "tin": "Sn", "antimony": "Sb", "tellurium": "Te",
     "iodine": "I", "xenon": "Xe", "cesium": "Cs", "caesium": "Cs",
-    "barium": "Ba", "lanthanum": "La", "cerium": "Ce", "hafnium": "Hf",
-    "tantalum": "Ta", "tungsten": "W", "rhenium": "Re", "osmium": "Os",
-    "iridium": "Ir", "platinum": "Pt", "gold": "Au", "mercury": "Hg",
-    "thallium": "Tl", "lead": "Pb", "bismuth": "Bi", "thorium": "Th",
-    "uranium": "U",
+    "barium": "Ba", "lanthanum": "La", "cerium": "Ce", "praseodymium": "Pr",
+    "neodymium": "Nd", "promethium": "Pm", "samarium": "Sm", "europium": "Eu",
+    "gadolinium": "Gd", "terbium": "Tb", "dysprosium": "Dy", "holmium": "Ho",
+    "erbium": "Er", "thulium": "Tm", "ytterbium": "Yb", "lutetium": "Lu",
+    "hafnium": "Hf", "tantalum": "Ta", "tungsten": "W", "rhenium": "Re",
+    "osmium": "Os", "iridium": "Ir", "platinum": "Pt", "gold": "Au",
+    "mercury": "Hg", "thallium": "Tl", "lead": "Pb", "bismuth": "Bi",
+    "polonium": "Po", "astatine": "At", "radon": "Rn", "francium": "Fr",
+    "radium": "Ra", "actinium": "Ac", "thorium": "Th", "protactinium": "Pa",
+    "uranium": "U", "neptunium": "Np", "plutonium": "Pu", "americium": "Am",
+    "curium": "Cm", "berkelium": "Bk", "californium": "Cf", "einsteinium": "Es",
+    "fermium": "Fm", "mendelevium": "Md", "nobelium": "No", "lawrencium": "Lr",
+    "rutherfordium": "Rf", "dubnium": "Db", "seaborgium": "Sg", "bohrium": "Bh",
+    "hassium": "Hs", "meitnerium": "Mt", "darmstadtium": "Ds", "roentgenium": "Rg",
+    "copernicium": "Cn", "nihonium": "Nh", "flerovium": "Fl", "moscovium": "Mc",
+    "livermorium": "Lv", "tennessine": "Ts", "oganesson": "Og",
 }  # fmt: skip
 
 #: Exponents beyond this contribute less than 1e-17 and are not evaluated.
@@ -107,13 +122,30 @@ def _symbol(name, charge=0.0, number=0):
     if charge <= 0:
         return word.capitalize()
     two, one = word[:2].capitalize(), word[:1].upper()
-    if round(charge) == 1 and one in ("H", "D", "T") and two != "He":
+    z = round(charge)
+    z_sym = _ELEMENTS[z] if 1 <= z < len(_ELEMENTS) and abs(charge - z) < 1e-3 else ""
+    if z == 1 and abs(charge - 1.0) < 1e-3 and one in ("H", "D", "T") and two != "He":
         return one
+    if z_sym:
+        if two == z_sym:
+            return two
+        if one == z_sym and not (len(word) == 2 and word == two):
+            return one
     if two in _ELEMENTS[1:]:
         return two
     if one in ("D", "T") or one in _ELEMENTS[1:]:
         return one
     return word.capitalize()
+
+
+def _split_coords(place):
+    decimals = re.search(r"\.(\d+)\s*$", place)
+    found = []
+    if decimals:
+        found = re.findall(rf"[-+]?\d*\.\d{{{len(decimals.group(1))}}}", place)
+    if "".join(found) != "".join(place.split()):  # exponents, or uneven decimals
+        found = _REAL.findall(place)
+    return found
 
 
 def _atom_values(text):
@@ -123,20 +155,39 @@ def _atom_values(text):
     the numbers are told apart by their decimals, as many as the last one has.
     """
     place, _, charge = text.upper().partition("CHARGE")
-    decimals = re.search(r"\.(\d+)\s*$", place)
-    found = []
-    if decimals:
-        found = re.findall(rf"[-+]?\d*\.\d{{{len(decimals.group(1))}}}", place)
-    if "".join(found) != "".join(place.split()):  # exponents, or uneven decimals
-        found = _REAL.findall(place)
-    tail = _CHARGE.findall(charge) if charge else []
+    if charge:
+        found = _split_coords(place)
+        tail = _CHARGE.findall(charge)
+    else:
+        tokens = place.rsplit(None, 1)
+        if len(tokens) == 2 and _CHARGE.fullmatch(tokens[1]):
+            found = _split_coords(tokens[0])
+            tail = [tokens[1]]
+            if len(found) != 3:
+                found = _split_coords(place)
+                tail = []
+        else:
+            found = _split_coords(place)
+            tail = []
     values = [_number(word) for word in found + tail[:1]]
     return values if len(values) == 4 else None
 
 
+def _assignment_body(line):
+    stripped = line.rstrip("\r\n")
+    if len(stripped) >= 20 and stripped[18:20] == "  ":
+        return stripped[20:]
+    match = re.match(
+        r"^\s*(?:CENTRE|CENTER|TYPE)\s+ASSIGNMENTS\s{0,2}", stripped, re.IGNORECASE
+    )
+    if match:
+        return stripped[match.end() :]
+    return stripped[20:]
+
+
 def _integers(lines, count, highest):
     """The integers of an ASSIGNMENTS block; large ones touch in the I3 columns."""
-    bodies = [line[20:].rstrip("\r\n") for line in lines]
+    bodies = [_assignment_body(line) for line in lines]
     values = " ".join(bodies).split()
     try:
         numbers = [int(value) for value in values]
@@ -150,7 +201,7 @@ def _integers(lines, count, highest):
             numbers = [int(value) for value in values]
         except ValueError as exc:
             raise WfnError("An assignment block of the file cannot be read.") from exc
-    if len(numbers) != count or min(numbers) < 1 or max(numbers) > highest:
+    if not numbers or len(numbers) != count or min(numbers) < 1 or max(numbers) > highest:
         raise WfnError("An assignment block does not match the header of the file.")
     return np.array(numbers)
 
@@ -166,11 +217,13 @@ class Wavefunction:
         self.charges = np.asarray(charges, dtype=float)
         self.centers = np.asarray(centers, dtype=int)  # zero-based
         self.exponents = np.asarray(exponents, dtype=float)
-        self.powers = np.array([TYPE_POWERS[t - 1] for t in types], dtype=int)
-        self.coefficients = np.asarray(
-            coefficients, dtype=float
-        )  # (orbital, primitive)
+        self.powers = np.array(
+            [TYPE_POWERS[t - 1] for t in types], dtype=int
+        ).reshape(-1, 3)
         self.occupations = np.asarray(occ, dtype=float)
+        self.coefficients = np.asarray(coefficients, dtype=float).reshape(
+            len(self.occupations), len(self.exponents)
+        )  # (orbital, primitive)
         self.title = ""
         self.energies = None  # of the orbitals, if the file has them
         self.spins = None  # "a", "b", "ab" or "?" for each orbital, if in the file
@@ -221,9 +274,11 @@ class Wavefunction:
         the alpha orbitals first, so the energy falls once where the beta ones begin.
         """
         occ = self.occupations
+        if (occ < -1e-6).any():
+            return None
         full = occ > 1e-6  # empty orbitals say nothing about the spins
         if self.spins is not None:
-            if "?" in self.spins:
+            if "?" in np.asarray(self.spins)[full]:
                 return None
             if self.multiplicity not in (None, 1) and all(
                 s == "ab" for s in np.asarray(self.spins)[full]
@@ -253,7 +308,7 @@ class Wavefunction:
                 and int(single.sum()) + 1 != self.multiplicity
             ):
                 return None
-            alpha = np.where(single, 1.0, occ / 2)
+            alpha = np.where(single, occ, occ / 2)
             return alpha, occ - alpha
         if self.energies is None or not np.allclose(occ[full], 1, atol=1e-5):
             return None
@@ -356,6 +411,17 @@ class Wavefunction:
             hessian,
         )
 
+    def core_derivatives(self, points):
+        """EDF core density (N,), gradient (N, 3) and Hessian (N, 3, 3)."""
+        out = [[], [], []]
+        for part in self._chunks(points):
+            core = self._core(part)
+            for slot, arr in zip(out, core):
+                slot.append(arr)
+        if not out[0]:
+            return np.zeros(0), np.zeros((0, 3)), np.zeros((0, 3, 3))
+        return tuple(np.concatenate(part) for part in out)
+
     def values(self, points):
         """Density (N,), Laplacian of the orbital part (N,), orbitals (N, orbital)."""
         out = [[], [], []]
@@ -365,6 +431,12 @@ class Wavefunction:
             curve = 2 * (sum(d * d for d in first) + phi * curve) @ self.occupations
             out[1].append(curve)
             out[2].append(phi)
+        if not out[0]:
+            return (
+                np.zeros(0),
+                np.zeros(0),
+                np.zeros((0, len(self.occupations))),
+            )
         return tuple(np.concatenate(part) for part in out)
 
     def _fast_terms(self, points, curved):
@@ -457,6 +529,8 @@ class Wavefunction:
                 np.stack([2 * (weighted * d).sum(axis=1) for d in first], axis=1)
                 + core[1]
             )
+        if not rho:
+            return np.zeros(0), np.zeros((0, 3))
         return np.concatenate(rho), np.concatenate(grad)
 
     def derivatives(self, points):
@@ -481,6 +555,13 @@ class Wavefunction:
             )
             out[2].append(hessian + core[2])
             out[3].append(0.5 * sum((d * d) @ occ for d in first))
+        if not out[0]:
+            return (
+                np.zeros(0),
+                np.zeros((0, 3)),
+                np.zeros((0, 3, 3)),
+                np.zeros(0),
+            )
         return tuple(np.concatenate(part) for part in out)
 
 
@@ -500,6 +581,8 @@ def parse_wfn(text):
     if re.match(r"\s*SLATER", lines[start], re.IGNORECASE):
         raise WfnError("Wavefunction files with Slater functions are not supported.")
     n_orbitals, n_primitives, n_nuclei = map(int, header.groups())
+    if n_orbitals < 1 or n_primitives < 1 or n_nuclei < 1:
+        raise WfnError("The file header declares no atoms, primitives, or orbitals.")
 
     symbols, coords, charges = [], [], []
     blocks = {"CENTRE": [], "TYPE": [], "EXPONENTS": []}
@@ -561,6 +644,15 @@ def parse_wfn(text):
         raise WfnError(
             "The exponents or coefficients do not match the header of the file."
         )
+    if (
+        not np.isfinite(coords).all()
+        or not np.isfinite(charges).all()
+        or not np.isfinite(exponents).all()
+        or not np.isfinite(orbitals).all()
+    ):
+        raise WfnError("The file holds coordinates, exponents, or coefficients that are not finite.")
+    if (np.asarray(exponents) <= 0).any():
+        raise WfnError("The file holds non-positive primitive exponents.")
     centers = _integers(blocks["CENTRE"], n_primitives, n_nuclei)
     types = _integers(blocks["TYPE"], n_primitives, 999)
     if types.max() > len(TYPE_POWERS):
@@ -597,7 +689,16 @@ class _Sections:
         try:
             values = [parse(word) for word in bodies[0].split()]
         except ValueError as exc:
-            raise WfnError(f"The section <{name}> cannot be read.") from exc
+            if kind is float:
+                values = [_number(word) for word in _REAL.findall(bodies[0])]
+                if not values:
+                    raise WfnError(f"The section <{name}> cannot be read.") from exc
+            else:
+                raise WfnError(f"The section <{name}> cannot be read.") from exc
+        if kind is float and count is not None and len(values) < count:
+            fused = [_number(word) for word in _REAL.findall(bodies[0])]
+            if len(fused) == count:
+                values = fused
         if count is not None and len(values) != count:
             raise WfnError(f"The section <{name}> does not hold {count} values.")
         if kind is float and not np.isfinite(values).all():
@@ -612,9 +713,19 @@ def parse_wfx(text):
         int(sections.words(f"Number of {what}", int, 1)[0])
         for what in ("Nuclei", "Primitives", "Occupied Molecular Orbitals")
     )
-    if "GTO" not in sections.words("Keywords", str):
+    if n_nuclei < 1 or n_primitives < 1 or n_orbitals < 1:
+        raise WfnError("The file declares no atoms, primitives, or orbitals.")
+    keywords = [re.sub(r"[^A-Za-z]", "", w).upper() for w in sections.words("Keywords", str)]
+    if "GTO" not in keywords:
         raise WfnError("Only .wfx files with Gaussian functions are supported.")
-    names = sections.words("Nuclear Names", str, n_nuclei)
+    name_bodies = sections.found.get("nuclear names")
+    if not name_bodies:
+        raise WfnError("The file has no section <Nuclear Names>.")
+    name_lines = [line.strip() for line in name_bodies[0].splitlines() if line.strip()]
+    if len(name_lines) == n_nuclei:
+        names = np.array(name_lines)
+    else:
+        names = sections.words("Nuclear Names", str, n_nuclei)
     charges = sections.words("Nuclear Charges", float, n_nuclei)
     numbers = (
         sections.words("Atomic Numbers", int, n_nuclei)
@@ -629,13 +740,23 @@ def parse_wfx(text):
     centers = sections.words("Primitive Centers", int, n_primitives)
     if types.min(initial=1) < 1 or types.max(initial=1) > len(TYPE_POWERS):
         raise WfnError("The file has functions beyond g, which are not supported.")
+    exponents = sections.words("Primitive Exponents", float, n_primitives)
+    if (exponents <= 0).any():
+        raise WfnError("The file holds non-positive primitive exponents.")
     body = sections.found.get("molecular orbital primitive coefficients", [""])[0]
     body = re.sub(
         r"<MO Number>.*?</MO Number>", "", body, flags=re.DOTALL | re.IGNORECASE
     )
     try:
-        coefficients = np.array([_number(word) for word in body.split()])
-        coefficients = coefficients.reshape(n_orbitals, n_primitives)
+        raw_coeffs = [_number(word) for word in body.split()]
+    except ValueError:
+        raw_coeffs = [_number(word) for word in _REAL.findall(body)]
+    if len(raw_coeffs) != n_orbitals * n_primitives:
+        fused = [_number(word) for word in _REAL.findall(body)]
+        if len(fused) == n_orbitals * n_primitives:
+            raw_coeffs = fused
+    try:
+        coefficients = np.array(raw_coeffs, dtype=float).reshape(n_orbitals, n_primitives)
     except ValueError as exc:
         raise WfnError("The orbital coefficients of the file cannot be read.") from exc
     if not np.isfinite(coefficients).all():
@@ -646,11 +767,16 @@ def parse_wfx(text):
         charges,
         _atoms(centers, n_nuclei),
         types,
-        sections.words("Primitive Exponents", float, n_primitives),
+        exponents,
         coefficients,
         sections.words("Molecular Orbital Occupation Numbers", float, n_orbitals),
     )
     wfn.title = " ".join(sections.found.get("title", [""])[0].split())
+    if "molecular orbital energies" in sections.found:
+        try:
+            wfn.energies = sections.words("Molecular Orbital Energies", float, n_orbitals)
+        except WfnError:
+            pass
     for tag, attr, kind in (
         ("Number of Alpha Electrons", "alpha_electrons", float),
         ("Number of Beta Electrons", "beta_electrons", float),
@@ -676,10 +802,13 @@ def parse_wfx(text):
             continue
         if (core.words("EDF Primitive Types", int, n) != 1).any():
             raise WfnError("The core density of the file has functions other than s.")
+        core_exp = core.words("EDF Primitive Exponents", float, n)
+        if (core_exp <= 0).any():
+            raise WfnError("The core density of the file holds non-positive exponents.")
         parts.append(
             (
                 _atoms(core.words("EDF Primitive Centers", int, n), n_nuclei),
-                core.words("EDF Primitive Exponents", float, n),
+                core_exp,
                 core.words("EDF Primitive Coefficients", float, n),
             )
         )

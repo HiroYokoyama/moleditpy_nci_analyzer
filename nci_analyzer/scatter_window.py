@@ -5,13 +5,6 @@ from __future__ import annotations
 import csv
 import os
 
-from matplotlib.backends.backend_qtagg import (
-    FigureCanvasQTAgg as FigureCanvas,
-)
-from matplotlib.backends.backend_qtagg import (
-    NavigationToolbar2QT as NavigationToolbar,
-)
-from matplotlib.figure import Figure
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QDialog,
@@ -23,6 +16,17 @@ from PySide6.QtWidgets import (
     QPushButton,
     QVBoxLayout,
 )
+
+# isort: split
+# PySide6 must be imported before matplotlib.backends.backend_qtagg so
+# matplotlib selects PySide6 rather than another installed Qt binding.
+from matplotlib.backends.backend_qtagg import (
+    FigureCanvasQTAgg as FigureCanvas,
+)
+from matplotlib.backends.backend_qtagg import (
+    NavigationToolbar2QT as NavigationToolbar,
+)
+from matplotlib.figure import Figure
 
 from . import PLUGIN_VERSION, nci
 
@@ -148,7 +152,12 @@ class ScatterWindow(QDialog):
         x_lo = self.options["scatter_x_min"]
         x_hi = self.options["scatter_x_max"]
         y_hi = self.options["scatter_y_max"]
-        x, y = nci.scatter_data(self.grid, (x_lo, x_hi), y_hi)
+        x, y = nci.scatter_data(
+            self.grid,
+            (x_lo, x_hi),
+            y_hi,
+            rho_cutoff=self.options.get("rho_cutoff"),
+        )
         sc = ax.scatter(
             x,
             y,
@@ -181,13 +190,20 @@ class ScatterWindow(QDialog):
         self.figure.tight_layout()
         self.canvas.draw_idle()
 
+    def _default_export_path(self, suffix):
+        if self.source_name:
+            stem = os.path.splitext(os.path.basename(self.source_name))[0]
+            directory = os.path.dirname(self.source_name)
+            return os.path.join(directory, f"{stem}_{suffix}")
+        return f"nci_{suffix}"
+
     def save_image(self):
         if self.grid is None:
             return
         path, _ = QFileDialog.getSaveFileName(
             self,
             "Save NCI Scatter Plot",
-            "nci_scatter.png",
+            self._default_export_path("scatter.png"),
             "PNG Image (*.png);;PDF Document (*.pdf);;SVG Image (*.svg)",
         )
         if not path:
@@ -203,7 +219,7 @@ class ScatterWindow(QDialog):
         path, _ = QFileDialog.getSaveFileName(
             self,
             "Export NCI Scatter Data",
-            "nci_scatter.csv",
+            self._default_export_path("scatter.csv"),
             "CSV Files (*.csv);;All Files (*)",
         )
         if not path:
@@ -212,6 +228,7 @@ class ScatterWindow(QDialog):
             self.grid,
             (self.options["scatter_x_min"], self.options["scatter_x_max"]),
             self.options["scatter_y_max"],
+            rho_cutoff=self.options.get("rho_cutoff"),
         )
         try:
             with open(path, "w", encoding="utf-8", newline="") as handle:
