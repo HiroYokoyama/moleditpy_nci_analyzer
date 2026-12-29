@@ -38,7 +38,8 @@ _HEADER = re.compile(
     re.IGNORECASE,
 )
 _ATOM = re.compile(
-    r"^\s*([A-Za-z0-9_]+(?:\s+\d+)?)\s*\(\s*CENTRE\s*\d+\s*\)(.*)$", re.IGNORECASE
+    r"^\s*([A-Za-z0-9_]+(?:\s+\d+)?)\s*\(\s*(?:CENTRE|CENTER)\s*(?:\d+|\*+)\s*\)(.*)$",
+    re.IGNORECASE,
 )
 _MO_HEADER = re.compile(r"^\s*(?:MO|NO)(?:\s|\d|\*)", re.IGNORECASE)
 _ENERGY = re.compile(r"ORB\.?\s*ENERGY\s*=\s*(\S+)", re.IGNORECASE)
@@ -97,12 +98,50 @@ _CORE_SHARE = 0.05
 _NO_CORE = ("H", "D", "T", "He")
 
 
+#: Threshold above which exp(-alpha * r^2) underflows to 0.0 in float64.
+_UNDERFLOW_EXPONENT = 750.0
+
+
 class WfnError(ValueError):
     """The file is not a wavefunction file this reader can use."""
 
 
 def _number(text):
     return float(_NO_LETTER.sub("E", text.replace("D", "E").replace("d", "e")))
+
+
+def _split_fused_float_token(word):
+    """Split a whitespace token of sign-delimited fused floats, or raise ValueError.
+
+    Only splits when every piece after the first begins with an explicit '+' or '-'
+    sign and the entire token is consumed, preventing silent loss of NaN/***/garbage
+    or ambiguous digit splitting between unsigned positive floats.
+    """
+    parts = []
+    pos = 0
+    end = len(word)
+    while pos < end:
+        if pos > 0 and word[pos] not in "+-":
+            raise ValueError(f"Unparseable float token: {word!r}")
+        match = _CHARGE.match(word, pos)
+        if match is None:
+            raise ValueError(f"Unparseable float token: {word!r}")
+        parts.append(_number(match.group(0)))
+        pos = match.end()
+    if not parts:
+        raise ValueError(f"Unparseable float token: {word!r}")
+    return parts
+
+
+def _parse_floats(text):
+    """Parse whitespace- and sign-fused floating-point numbers strictly."""
+    values = []
+    for word in text.split():
+        try:
+            values.append(_number(word))
+        except ValueError:
+            values.extend(_split_fused_float_token(word))
+    return values
 
 
 def _symbol(name, charge=0.0, number=0):
@@ -144,7 +183,10 @@ def _split_coords(place):
     if decimals:
         found = re.findall(rf"[-+]?\d*\.\d{{{len(decimals.group(1))}}}", place)
     if "".join(found) != "".join(place.split()):  # exponents, or uneven decimals
-        found = _REAL.findall(place)
+        try:
+            return [str(v) for v in _parse_floats(place)]
+        except ValueError:
+            return []
     return found
 
 
@@ -277,28 +319,38 @@ class Wavefunction:
         if (occ < -1e-6).any():
             return None
         full = occ > 1e-6  # empty orbitals say nothing about the spins
-        if self.spins is not None:
-            if "?" in np.asarray(self.spins)[full]:
-                return None
-            if self.multiplicity not in (None, 1) and all(
-                s == "ab" for s in np.asarray(self.spins)[full]
-            ):
-                return None
-            alpha = occ * np.array(
-                [{"a": 1.0, "b": 0.0}.get(s, 0.5) for s in self.spins]
-            )
-            beta = occ - alpha
+
+        def _matches_metadata(alpha, beta):
             if (
                 self.alpha_electrons is not None
                 and abs(alpha.sum() - self.alpha_electrons) > 1e-2
             ):
-                return None
+                return False
             if (
                 self.beta_electrons is not None
                 and abs(beta.sum() - self.beta_electrons) > 1e-2
             ):
+                return False
+            return not (
+                self.multiplicity is not None
+                and abs(abs(alpha.sum() - beta.sum()) + 1 - self.multiplicity) > 1e-2
+            )
+
+        if self.spins is not None:
+            full_spins = np.asarray(self.spins)[full]
+            if "?" in full_spins:
                 return None
-            return alpha, beta
+            if len(full_spins) and all(s == "ab" for s in full_spins):
+                if self.multiplicity not in (None, 1):
+                    return None
+                total = float(occ[full].sum())
+                if abs(total - round(total)) < 0.05 and round(total) % 2 == 1:
+                    return None
+            alpha = occ * np.array(
+                [{"a": 1.0, "b": 0.0}.get(s, 0.5) for s in self.spins]
+            )
+            beta = occ - alpha
+            return (alpha, beta) if _matches_metadata(alpha, beta) else None
         if occ.max(initial=0) > 1 + 1e-6:
             if not np.isin(np.round(occ[full], 5), (1.0, 2.0)).all():
                 return None
@@ -309,21 +361,42 @@ class Wavefunction:
             ):
                 return None
             alpha = np.where(single, occ, occ / 2)
-            return alpha, occ - alpha
-        if self.energies is None or not np.allclose(occ[full], 1, atol=1e-5):
+            beta = occ - alpha
+            if _matches_metadata(alpha, beta):
+                return alpha, beta
+            if (
+                self.alpha_electrons is not None
+                and self.beta_electrons is not None
+                and _matches_metadata(beta, alpha)
+            ):
+                return beta, alpha
             return None
-        falls = np.flatnonzero(np.diff(self.energies[full]) < -1e-6)
+        if not np.allclose(occ[full], 1, atol=1e-5):
+            return None
+        if (
+            self.alpha_electrons is not None
+            and self.beta_electrons is not None
+        ):
+            zeros = np.zeros_like(occ)
+            if abs(self.beta_electrons) <= 1e-2 and _matches_metadata(occ, zeros):
+                return occ.copy(), zeros
+            if abs(self.alpha_electrons) <= 1e-2 and _matches_metadata(zeros, occ):
+                return zeros, occ.copy()
+        if self.energies is None:
+            return None
+        falls = np.flatnonzero(np.diff(self.energies[full]) < -1e-4)
         if len(falls) == 0 and full.sum() == 2:
             first, second = np.flatnonzero(full)
             if (
-                abs(self.energies[first] - self.energies[second]) <= 1e-6
+                abs(self.energies[first] - self.energies[second]) <= 1e-4
                 and abs(self._orbital_overlap(first, second)) > 1e-4
             ):
                 falls = np.array([0])
         if len(falls) > 1 or (len(falls) == 0 and full.sum() > 1):
             return None
-        alpha = np.cumsum(full) <= (falls[0] if len(falls) else 0) + 1
-        return occ * alpha, occ * ~alpha
+        alpha_mask = np.cumsum(full) <= (falls[0] if len(falls) else 0) + 1
+        alpha, beta = occ * alpha_mask, occ * ~alpha_mask
+        return (alpha, beta) if _matches_metadata(alpha, beta) else None
 
     def missing_cores(self):
         """Indices of the atoms whose core electrons are not in the file (ECP)."""
@@ -349,17 +422,23 @@ class Wavefunction:
         order 0: [phi]; 1: + x, y, z; 2: + xx, yy, zz, xy, xz, yz.
         """
         delta = points[:, None, :] - self.coords[None, :, :]
-        nearest = (delta**2).sum(axis=2).min(axis=0)
+        with np.errstate(over="ignore"):
+            r2_atoms = (delta**2).sum(axis=2)
+        nearest = r2_atoms.min(axis=0)
         used = np.flatnonzero(self.exponents * nearest[self.centers] < _EXPONENT_CUTOFF)
         delta = delta[:, self.centers[used], :]
         alpha = self.exponents[used]
         powers = self.powers[used]
+        with np.errstate(over="ignore", invalid="ignore"):
+            exponent = alpha * r2_atoms[:, self.centers[used]]
+        active = exponent < _UNDERFLOW_EXPONENT
+        gauss = np.where(active, np.exp(-np.where(active, exponent, 0.0)), 0.0)
         factor = []  # per axis: value and derivatives of x^l, with those of the Gaussian
         for axis in range(3):
-            x = delta[:, :, axis]
+            x = np.where(active, delta[:, :, axis], 0.0)
             power = powers[:, axis]
             table = [np.ones_like(x)]
-            for _ in range(power.max(initial=0) + 2):
+            for _ in range(power.max(initial=0) + order):
                 table.append(table[-1] * x)
             table = np.stack(table)
             column = np.arange(len(used))
@@ -378,7 +457,6 @@ class Wavefunction:
                     + 4 * alpha**2 * monomial(2)
                 )
             factor.append(terms)
-        gauss = np.exp(-alpha * (delta**2).sum(axis=2))
         wanted = [(0, 0, 0)]
         if order >= 1:
             wanted += [(1, 0, 0), (0, 1, 0), (0, 0, 1)]
@@ -402,12 +480,18 @@ class Wavefunction:
         """Density, gradient and Hessian of the replaced core electrons."""
         delta = points[:, None, :] - self.coords[self.core_centers][None]
         a = self.core_exponents
-        value = self.core_coefficients * np.exp(-a * (delta**2).sum(axis=2))
-        hessian = 4 * np.einsum("nk,nki,nkj->nij", value * a * a, delta, delta)
+        with np.errstate(over="ignore", invalid="ignore"):
+            exponent = a * (delta**2).sum(axis=2)
+        active = exponent < _UNDERFLOW_EXPONENT
+        delta_safe = np.where(active[:, :, None], delta, 0.0)
+        value = np.where(
+            active, self.core_coefficients * np.exp(-np.where(active, exponent, 0.0)), 0.0
+        )
+        hessian = 4 * np.einsum("nk,nki,nkj->nij", value * a * a, delta_safe, delta_safe)
         hessian -= 2 * (value @ a)[:, None, None] * np.eye(3)
         return (
             value.sum(axis=1),
-            -2 * np.einsum("nk,nki->ni", value * a, delta),
+            -2 * np.einsum("nk,nki->ni", value * a, delta_safe),
             hessian,
         )
 
@@ -446,7 +530,8 @@ class Wavefunction:
         is one array for the Laplacian instead of six.
         """
         delta = points[:, None, :] - self.coords[None, :, :]
-        square = (delta**2).sum(axis=2)
+        with np.errstate(over="ignore"):
+            square = (delta**2).sum(axis=2)
         nearest = square.min(axis=0)
         used = np.flatnonzero(self.exponents * nearest[self.centers] < _EXPONENT_CUTOFF)
         center, alpha, power = (
@@ -458,7 +543,20 @@ class Wavefunction:
             np.stack([center, alpha]), axis=1, return_inverse=True
         )
         far = square[:, shells[0].astype(int)]
-        gauss = np.exp(-shells[1] * far)[:, shell.ravel()]
+        with np.errstate(over="ignore", invalid="ignore"):
+            shell_exp = shells[1] * far
+        gauss = np.where(
+            shell_exp < _UNDERFLOW_EXPONENT,
+            np.exp(-np.where(shell_exp < _UNDERFLOW_EXPONENT, shell_exp, 0.0)),
+            0.0,
+        )[:, shell.ravel()]
+        min_alpha = np.full(len(self.coords), np.inf)
+        if len(used):
+            np.minimum.at(min_alpha, center, alpha)
+        with np.errstate(over="ignore", invalid="ignore"):
+            atom_active = (min_alpha[None, :] * square) < _UNDERFLOW_EXPONENT
+        delta = np.where(atom_active[:, :, None], delta, 0.0)
+        square = np.where(atom_active, square, 0.0)
         matrix = self.coefficients[:, used].T
         highest = power.max(initial=0)
         table = np.ones((highest + 1, *delta.shape))  # power, point, atom, axis
@@ -567,6 +665,7 @@ class Wavefunction:
 
 def parse_wfn(text):
     """The Wavefunction described by the text of a .wfn file."""
+    text = text.lstrip("\ufeff")
     lines = text.splitlines()
     start, header = next(
         (
@@ -590,6 +689,8 @@ def parse_wfn(text):
     ended = extra = False
     for line in lines[start + 1 :]:
         word = line.split(None, 1)[0].upper() if line.strip() else ""
+        if word == "CENTER":
+            word = "CENTRE"
         atom = _ATOM.match(line) if len(symbols) < n_nuclei else None
         if atom:
             values = _atom_values(atom.group(2))
@@ -626,20 +727,26 @@ def parse_wfn(text):
                 except ValueError as exc:
                     raise WfnError("An orbital energy cannot be read.") from exc
             orbitals.append([])
-        elif word == "END":
+        elif word in ("END", "ENDDATA"):
             ended = True
             break
         elif orbitals:
-            orbitals[-1].extend(_number(v) for v in _REAL.findall(line))
+            try:
+                orbitals[-1].extend(_parse_floats(line))
+            except ValueError as exc:
+                raise WfnError("An orbital coefficient line cannot be read.") from exc
     if not ended:
         raise WfnError("The file ends early: its END DATA line is missing.")
     if len(symbols) != n_nuclei or len(orbitals) != n_orbitals:
         raise WfnError(
             "The file does not hold the atoms and orbitals its header announces."
         )
-    exponents = [
-        _number(v) for line in blocks["EXPONENTS"] for v in _REAL.findall(line[9:])
-    ]
+    try:
+        exponents = [
+            v for line in blocks["EXPONENTS"] for v in _parse_floats(line[9:])
+        ]
+    except ValueError as exc:
+        raise WfnError("The primitive exponents of the file cannot be read.") from exc
     if len(exponents) != n_primitives or any(len(o) != n_primitives for o in orbitals):
         raise WfnError(
             "The exponents or coefficients do not match the header of the file."
@@ -673,9 +780,10 @@ class _Sections:
     """
 
     def __init__(self, text):
+        text = text.lstrip("\ufeff")
         self.found = {}
         for name, body in re.findall(
-            r"^[ \t]*<([^/<>\n]+?)>[ \t]*\n?(.*?)</[ \t]*\1[ \t]*>",
+            r"(?:^|(?<=>))[ \t]*<([^/<>\n]+?)>[ \t]*\n?(.*?)</[ \t]*\1[ \t]*>",
             text,
             re.DOTALL | re.MULTILINE | re.IGNORECASE,
         ):
@@ -685,20 +793,13 @@ class _Sections:
         bodies = self.found.get(name.lower())
         if not bodies:
             raise WfnError(f"The file has no section <{name}>.")
-        parse = _number if kind is float else kind
         try:
-            values = [parse(word) for word in bodies[0].split()]
-        except ValueError as exc:
             if kind is float:
-                values = [_number(word) for word in _REAL.findall(bodies[0])]
-                if not values:
-                    raise WfnError(f"The section <{name}> cannot be read.") from exc
+                values = _parse_floats(bodies[0])
             else:
-                raise WfnError(f"The section <{name}> cannot be read.") from exc
-        if kind is float and count is not None and len(values) < count:
-            fused = [_number(word) for word in _REAL.findall(bodies[0])]
-            if len(fused) == count:
-                values = fused
+                values = [kind(word) for word in bodies[0].split()]
+        except ValueError as exc:
+            raise WfnError(f"The section <{name}> cannot be read.") from exc
         if count is not None and len(values) != count:
             raise WfnError(f"The section <{name}> does not hold {count} values.")
         if kind is float and not np.isfinite(values).all():
@@ -748,14 +849,7 @@ def parse_wfx(text):
         r"<MO Number>.*?</MO Number>", "", body, flags=re.DOTALL | re.IGNORECASE
     )
     try:
-        raw_coeffs = [_number(word) for word in body.split()]
-    except ValueError:
-        raw_coeffs = [_number(word) for word in _REAL.findall(body)]
-    if len(raw_coeffs) != n_orbitals * n_primitives:
-        fused = [_number(word) for word in _REAL.findall(body)]
-        if len(fused) == n_orbitals * n_primitives:
-            raw_coeffs = fused
-    try:
+        raw_coeffs = _parse_floats(body)
         coefficients = np.array(raw_coeffs, dtype=float).reshape(n_orbitals, n_primitives)
     except ValueError as exc:
         raise WfnError("The orbital coefficients of the file cannot be read.") from exc
@@ -777,20 +871,25 @@ def parse_wfx(text):
             wfn.energies = sections.words("Molecular Orbital Energies", float, n_orbitals)
         except WfnError:
             pass
-    for tag, attr, kind in (
-        ("Number of Alpha Electrons", "alpha_electrons", float),
-        ("Number of Beta Electrons", "beta_electrons", float),
-        ("Electronic Spin Multiplicity", "multiplicity", int),
+    for tag, attr in (
+        ("Number of Alpha Electrons", "alpha_electrons"),
+        ("Number of Beta Electrons", "beta_electrons"),
     ):
         if tag.lower() in sections.found:
-            setattr(wfn, attr, kind(sections.words(tag, kind, 1)[0]))
+            setattr(wfn, attr, float(sections.words(tag, float, 1)[0]))
+    if "electronic spin multiplicity" in sections.found:
+        mult_val = float(sections.words("Electronic Spin Multiplicity", float, 1)[0])
+        if abs(mult_val - round(mult_val)) > 1e-6:
+            raise WfnError("The section <Electronic Spin Multiplicity> cannot be read.")
+        wfn.multiplicity = round(mult_val)
     spins = {"alpha": "a", "beta": "b", "alpha and beta": "ab", "unknown": "?"}
-    lines = sections.found.get("molecular orbital spin types", [""])[0].splitlines()
-    named = [
-        spins.get(" ".join(line.lower().split())) for line in lines if line.strip()
-    ]
-    if len(named) == n_orbitals and all(named):
-        wfn.spins = named
+    if "molecular orbital spin types" in sections.found:
+        lines = sections.found["molecular orbital spin types"][0].splitlines()
+        raw_lines = [" ".join(line.lower().split()) for line in lines if line.strip()]
+        if len(raw_lines) == n_orbitals:
+            wfn.spins = [spins.get(line, "?") for line in raw_lines]
+        elif raw_lines:
+            wfn.spins = ["?"] * n_orbitals
     cores = [
         _Sections(body)
         for body in sections.found.get("additional electron density function (edf)", [])
@@ -828,7 +927,7 @@ def _atoms(numbers, n_nuclei):
 def read_wfn(path):
     """The Wavefunction in the .wfn or .wfx file at *path*."""
     with open(path, encoding="utf-8", errors="replace") as handle:
-        text = handle.read()
+        text = handle.read().lstrip("\ufeff")
     if re.search(r"^\s*<Number of Nuclei>", text, re.IGNORECASE | re.MULTILINE):
         return parse_wfx(text)
     return parse_wfn(text)

@@ -313,11 +313,13 @@ def write_cube(path, wfn, grid, field="rdg", rho_cutoff=None):
         handle.write(f"{ny:5d}{0.0:12.6f}{step:12.6f}{0.0:12.6f}\n")
         handle.write(f"{nz:5d}{0.0:12.6f}{0.0:12.6f}{step:12.6f}\n")
         for symbol, charge, coord in zip(wfn.symbols, wfn.charges, wfn.coords):
-            atomic_num = _SYMBOL_TO_Z.get(symbol, max(0, round(float(charge))))
+            q = float(charge)
+            if q <= 0.0:
+                atomic_num = 0
+            else:
+                atomic_num = _SYMBOL_TO_Z.get(symbol, max(0, round(q)))
             x, y, z = (float(v) for v in coord)
-            handle.write(
-                f"{atomic_num:5d}{float(charge):12.6f}{x:12.6f}{y:12.6f}{z:12.6f}\n"
-            )
+            handle.write(f"{atomic_num:5d}{q:12.6f}{x:12.6f}{y:12.6f}{z:12.6f}\n")
         for ix in range(nx):
             for iy in range(ny):
                 row = values[ix, iy]

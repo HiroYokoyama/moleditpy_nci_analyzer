@@ -198,7 +198,8 @@ class ScatterWindow(QDialog):
         return f"nci_{suffix}"
 
     def save_image(self):
-        if self.grid is None:
+        grid = self.grid
+        if grid is None:
             return
         path, _ = QFileDialog.getSaveFileName(
             self,
@@ -206,7 +207,7 @@ class ScatterWindow(QDialog):
             self._default_export_path("scatter.png"),
             "PNG Image (*.png);;PDF Document (*.pdf);;SVG Image (*.svg)",
         )
-        if not path:
+        if not path or self.grid is not grid:
             return
         try:
             self.figure.savefig(path, dpi=self.options["scatter_dpi"])
@@ -214,7 +215,8 @@ class ScatterWindow(QDialog):
             QMessageBox.critical(self, "NCI Analyzer", f"Could not save image:\n{exc}")
 
     def export_csv(self):
-        if self.grid is None:
+        grid = self.grid
+        if grid is None:
             return
         path, _ = QFileDialog.getSaveFileName(
             self,
@@ -222,10 +224,10 @@ class ScatterWindow(QDialog):
             self._default_export_path("scatter.csv"),
             "CSV Files (*.csv);;All Files (*)",
         )
-        if not path:
+        if not path or self.grid is not grid:
             return
         x, y = nci.scatter_data(
-            self.grid,
+            grid,
             (self.options["scatter_x_min"], self.options["scatter_x_max"]),
             self.options["scatter_y_max"],
             rho_cutoff=self.options.get("rho_cutoff"),
