@@ -96,6 +96,8 @@ _EXPONENT_CUTOFF = 40.0
 _CORE_SHARE = 0.05
 #: Elements for which a charge of 1 or 2 is that of the whole nucleus.
 _NO_CORE = ("H", "D", "T", "He")
+#: Numbers of electrons that effective core potentials usually replace.
+_ECP_CORES = (10, 18, 28, 36, 46, 54, 60, 68, 78)
 
 
 #: Threshold above which exp(-alpha * r^2) underflows to 0.0 in float64.
@@ -175,6 +177,19 @@ def _symbol(name, charge=0.0, number=0):
     if one in ("D", "T") or one in _ELEMENTS[1:]:
         return one
     return word.capitalize()
+
+
+def _ecp_symbol(name, charge):
+    """The element of a two-letter label if the charge is what a usual ECP leaves of it.
+
+    GAMESS writes labels in capitals. BI with charge 5 is then bismuth without 78 core
+    electrons, though the charge alone fits boron.
+    """
+    match = re.search(r"[A-Za-z]+", name)
+    symbol = match.group(0).capitalize() if match else ""
+    if len(symbol) != 2 or symbol not in _ELEMENTS:
+        return None
+    return symbol if _ELEMENTS.index(symbol) - charge in _ECP_CORES else None
 
 
 def _split_coords(place):
@@ -683,7 +698,7 @@ def parse_wfn(text):
     if n_orbitals < 1 or n_primitives < 1 or n_nuclei < 1:
         raise WfnError("The file header declares no atoms, primitives, or orbitals.")
 
-    symbols, coords, charges = [], [], []
+    labels, symbols, coords, charges = [], [], [], []
     blocks = {"CENTRE": [], "TYPE": [], "EXPONENTS": []}
     orbitals, occupations, energies = [], [], []
     ended = extra = False
@@ -696,6 +711,7 @@ def parse_wfn(text):
             values = _atom_values(atom.group(2))
             if values is None:
                 raise WfnError(f"The line of atom {len(symbols) + 1} cannot be read.")
+            labels.append(atom.group(1))
             symbols.append(_symbol(atom.group(1), values[3]))
             coords.append(values[:3])
             charges.append(values[3])
@@ -768,6 +784,10 @@ def parse_wfn(text):
         symbols, coords, charges, centers - 1, types, exponents, orbitals, occupations
     )
     wfn.title = lines[0].strip() if start else ""
+    heavy = [_ecp_symbol(name, charge) for name, charge in zip(labels, charges)]
+    if any(two and two != one for two, one in zip(heavy, symbols)):
+        for k in wfn.missing_cores():
+            wfn.symbols[k] = heavy[k] or wfn.symbols[k]
     if np.isfinite(energies).all() and any(e > -1e29 for e in energies):
         wfn.energies = np.array(energies)
     return wfn
