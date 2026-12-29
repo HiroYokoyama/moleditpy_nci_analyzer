@@ -15,6 +15,13 @@ def load(name):
     return read_wfn(os.path.join(FOLDER, name))
 
 
+def test_capital_label_of_an_ecp_atom_from_gamess():
+    """GAMESS, BiH3, RHF/SBKJC: "BI" with charge 5 is bismuth, not boron."""
+    wfn = load("gamess_bih3_sbkjc.wfn")
+    assert wfn.symbols == ["Bi", "H", "H", "H"]
+    assert wfn.missing_cores() == [0]
+
+
 def test_rdg_matches_finite_differences_and_sign_lambda2():
     wfn = load("water_dimer.wfn")
     # Midpoint of O-H...O hydrogen bond region and a general off-atom point
