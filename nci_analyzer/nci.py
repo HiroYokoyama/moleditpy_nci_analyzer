@@ -27,6 +27,9 @@ RDG_FACTOR = 1.0 / (2.0 * (3.0 * np.pi**2) ** (1.0 / 3.0))
 #: Sentinel RDG value assigned where rho is negligible or above rho_cutoff.
 RDG_MASK_VALUE = 100.0
 _MIN_RHO = 1e-12
+#: Natural orbitals of a relaxed correlated density (MP2, CC) can have slightly
+#: negative occupations. They belong to the density and are used as they are.
+_MIN_OCCUPATION = -0.1
 _CHUNK = 4096
 _THREADS = min(4, max(1, os.cpu_count() or 1))
 #: Upper bound on grid points. The grid retains three float64 arrays
@@ -68,7 +71,7 @@ def validate_wavefunction(wfn):
             raise WfnError(f"The {name} of the file are not finite numbers.")
     if (wfn.exponents <= 0).any():
         raise WfnError("The file has a Gaussian exponent that is not positive.")
-    if (wfn.occupations < 0).any():
+    if (wfn.occupations < _MIN_OCCUPATION).any():
         raise WfnError("The file has a negative orbital occupation.")
     if (wfn.core_exponents <= 0).any():
         raise WfnError("The file has a core-density exponent that is not positive.")

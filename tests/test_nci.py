@@ -226,6 +226,40 @@ def test_validate_wavefunction_rejects_unphysical_values():
     assert nci.validate_wavefunction(good) is good
 
 
+def test_slightly_negative_natural_occupations_are_accepted_and_kept():
+    # Gaussian MP2 with Density=Current: natural orbitals of the relaxed density.
+    wfn = load("h2o_mp2.wfn")
+    assert wfn.occupations.min() == pytest.approx(-0.0004511, abs=1e-9)
+    assert nci.validate_wavefunction(wfn) is wfn
+    assert wfn.occupations.min() == pytest.approx(-0.0004511, abs=1e-9)
+
+    rng = np.random.default_rng(3)
+    pts = wfn.coords[rng.integers(3, size=60)] + rng.normal(0.0, 1.0, (60, 3))
+    rho, rdg, sl2 = nci.evaluate_points(wfn, pts)
+    phi = wfn._orbitals(pts, 0)[0]
+    assert np.allclose(rho, (phi**2) @ wfn.occupations, rtol=1e-12, atol=0.0)
+    assert np.isfinite(rdg).all() and np.isfinite(sl2).all()
+
+
+def test_points_of_negative_density_are_masked():
+    from nci_analyzer.wavefunction import Wavefunction, WfnError
+
+    # The diffuse orbital with the negative occupation wins far from the nucleus.
+    wfn = Wavefunction(
+        ["H"], [[0, 0, 0]], [1], [0, 0], [1, 1], [1.0, 0.1], np.eye(2), [2.0, -0.05]
+    )
+    assert nci.validate_wavefunction(wfn) is wfn
+    rho, rdg, sl2 = nci.evaluate_points(wfn, [[0.5, 0, 0], [3.0, 0, 0]])
+    assert rho[0] > 0.0 > rho[1]
+    assert rdg[0] < nci.RDG_MASK_VALUE
+    assert rdg[1] == nci.RDG_MASK_VALUE
+    assert sl2[1] == 0.0
+
+    wfn.occupations[1] = -0.11
+    with pytest.raises(WfnError, match="negative orbital occupation"):
+        nci.validate_wavefunction(wfn)
+
+
 def test_validate_wavefunction_rejects_empty_structures():
     from nci_analyzer.wavefunction import Wavefunction, WfnError
 
