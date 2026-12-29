@@ -557,3 +557,55 @@ def test_stop_worker_race_when_finished_after_wait_timeout(context, qapp):
     assert fake_worker not in window._abandoned_workers
     fake_worker.deleteLater.assert_called()
     window.close()
+
+
+def test_state_for_project_empty_when_dialog_closed(context, qapp):
+    wfn_path = os.path.join(FOLDER, "h2o_631gd.wfn")
+    context.menus["Analysis/Wavefunction/NCI Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file(wfn_path)
+    assert context.save()["wfn"] == wfn_path
+
+    # Closing the dialog must not leave zombie project state behind.
+    window.close()
+    assert not window.isVisible()
+    assert window.state_for_project() == {}
+    assert context.save() == {}
+
+
+def test_restore_and_reopen_skip_when_workspace_empty(context, qapp):
+    wfn_path = os.path.join(FOLDER, "h2o_631gd.wfn")
+    assert context.current_molecule is None
+
+    # load_state / reopen must return early without opening the dialog or loading.
+    context.load({"wfn": wfn_path, "options": {"grid_spacing": 0.30}})
+    qapp.processEvents()
+    assert plugin.WINDOW_ID not in context.windows
+    assert context.current_molecule is None
+
+    # Direct restore() with no host molecule returns False and skips load_file().
+    context.menus["Analysis/Wavefunction/NCI Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.restore(wfn_path, {"grid_spacing": 0.30}) is False
+    assert window.wfn is None
+    assert context.current_molecule is None
+    window.close()
+
+
+def test_clear_overlay_tolerates_torndown_plotter(context, qapp):
+    context.menus["Analysis/Wavefunction/NCI Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+
+    class TornDownPlotter:
+        def __init__(self):
+            self.actors = {}
+
+        def remove_actor(self, name, render=True):
+            raise RuntimeError("plotter already destroyed")
+
+        def render(self):
+            raise RuntimeError("plotter already destroyed")
+
+    context.plotter = TornDownPlotter()
+    window.clear_overlay()  # must not raise
+    window.close()

@@ -101,6 +101,8 @@ def initialize(context):
         QTimer.singleShot(0, lambda: reopen(path, state.get("options")))
 
     def reopen(path, options):
+        if context.current_molecule is None:
+            return
         found = _find_file(path, context.get_current_file())
         if found is None:
             context.show_status_message(
