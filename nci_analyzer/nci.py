@@ -47,9 +47,13 @@ MAX_GRID_POINTS = 32_000_000
 #: Search range (bohr) for the maximum of the valence density around an atom
 #: whose core electrons are not in the file.
 _CORE_SEARCH = 2.5
-#: The missing core density no longer matters beyond this multiple of the radius
-#: of that maximum (see tests/README.md).
-_CORE_REACH = 1.6
+#: The false RDG surface of that maximum ends between these multiples of its
+#: radius; found by comparison with all-electron densities (see tests/README.md).
+_CORE_REACH = (1.45, 1.6)
+#: Number of directions in which that limit is determined.
+_CORE_DIRECTIONS = 400
+#: The occupations of a complete file add up to a whole number within this.
+_WHOLE_ELECTRONS = 0.05
 
 
 def validate_wavefunction(wfn):
@@ -84,6 +88,28 @@ def validate_wavefunction(wfn):
     return wfn
 
 
+def missing_electrons_note(wfn):
+    """Say that occupied orbitals are missing from the file, or return ""."""
+    total = wfn.electrons
+    if wfn.alpha_electrons is not None and wfn.beta_electrons is not None:
+        stated = wfn.alpha_electrons + wfn.beta_electrons
+        # The stated number may include the electrons of the core density.
+        if min(abs(stated - total), abs(stated - wfn.all_electrons)) > (
+            _WHOLE_ELECTRONS
+        ):
+            return (
+                f"The orbitals hold {total:.2f} electrons, but the file states "
+                f"{stated:g}: occupied orbitals are missing, so the density and "
+                "all results may be wrong."
+            )
+    if abs(total - round(total)) > _WHOLE_ELECTRONS:
+        return (
+            f"The orbitals hold {total:.2f} electrons, not a whole number: the file "
+            "may lack occupied orbitals, so the density and all results may be wrong."
+        )
+    return ""
+
+
 @dataclass
 class NciGrid:
     """Reduced density gradient and sign(lambda2)*rho on a 3D Cartesian grid."""
@@ -93,8 +119,9 @@ class NciGrid:
     rho: np.ndarray  # shape (nx, ny, nz)
     rdg: np.ndarray  # shape (nx, ny, nz)
     sign_lambda2_rho: np.ndarray  # shape (nx, ny, nz)
-    #: (center, radius) in bohr around atoms without core density
-    core_spheres: tuple = ()
+    #: (center, limits in the directions of _sphere()) in bohr, for each atom
+    #: whose missing core leaves a false shell
+    core_regions: tuple = ()
     version: str = PLUGIN_VERSION
 
     @property
@@ -243,54 +270,75 @@ def compute_grid(wfn, spacing=0.20, margin=3.0, progress=None, cancelled=None):
         rho=rho_grid,
         rdg=rdg_grid,
         sign_lambda2_rho=sl2_grid,
-        core_spheres=missing_core_spheres(wfn),
+        core_regions=missing_core_regions(wfn),
     )
 
 
-def missing_core_spheres(wfn):
-    """Spheres (center, radius) in bohr where the density lacks an ECP core.
+def _sphere():
+    """Evenly spread unit vectors, shape (_CORE_DIRECTIONS, 3)."""
+    k = np.arange(_CORE_DIRECTIONS) + 0.5
+    z = 1.0 - 2.0 * k / _CORE_DIRECTIONS
+    turn = np.pi * (1.0 + 5.0**0.5) * k
+    flat = np.sqrt(1.0 - z * z)
+    return np.column_stack([flat * np.cos(turn), flat * np.sin(turn), z])
+
+
+def missing_core_regions(wfn):
+    """Regions (center, limits) in bohr where the density lacks an ECP core.
 
     Without the core, the density of the valence electrons has a maximum on a
     shell around the nucleus. Its gradient vanishes there, which would give a
     closed RDG surface around the atom that the complete density does not have.
+    Outwards from the shell the RDG rises. Where it falls again, a real contact
+    or bond begins, so the region ends there in that direction.
     """
     missing = wfn.missing_cores()
     if not missing:
         return ()
-    steps = np.array([-1.0, 0.0, 1.0])
-    directions = np.stack(np.meshgrid(steps, steps, steps), axis=-1).reshape(-1, 3)
-    directions = directions[np.abs(directions).sum(axis=1) > 0]
-    directions /= np.linalg.norm(directions, axis=1)[:, None]
+    directions = _sphere()
     radii = np.arange(0.0, _CORE_SEARCH, 0.02)
-    spheres = []
+    regions = []
     for index in missing:
         center = wfn.coords[index]
-        rays = center + radii[:, None, None] * directions
+        some = directions[:: _CORE_DIRECTIONS // 40]
+        rays = center + radii[:, None, None] * some
         rho = wfn.density(rays.reshape(-1, 3)).reshape(len(radii), -1)
         peak = (rho[1:-1] > rho[:-2]) & (rho[1:-1] >= rho[2:]) & (rho[1:-1] > 1e-3)
         found = peak.any(axis=0)
         # A shell is there in most directions. Fewer maxima are those of neighbours,
         # as around a cation without valence electrons.
-        if 2 * found.sum() <= len(directions):
+        if 2 * found.sum() <= len(some):
             continue
         first = radii[1:-1][peak.argmax(axis=0)[found]].min()
-        spheres.append((center.copy(), float(_CORE_REACH * first)))
-    return tuple(spheres)
+        ends = first * np.linspace(*_CORE_REACH, 7)
+        rays = center + ends[:, None, None] * directions
+        rdg = evaluate_points(wfn, rays.reshape(-1, 3))[1].reshape(len(ends), -1)
+        rising = np.logical_and.accumulate(rdg[1:] >= rdg[:-1], axis=0)
+        regions.append((center.copy(), ends[rising.sum(axis=0)]))
+    return tuple(regions)
 
 
 def _mask_cores(rdg, grid):
-    """Set *rdg* to RDG_MASK_VALUE in the core spheres of *grid*, in place."""
-    for center, radius in grid.core_spheres:
+    """Set *rdg* to RDG_MASK_VALUE in the core regions of *grid*, in place."""
+    for center, limits in grid.core_regions:
         offset = (center - grid.origin) / grid.spacing
-        reach = radius / grid.spacing
+        reach = limits.max() / grid.spacing
         low = np.maximum(np.ceil(offset - reach).astype(int), 0)
         high = np.minimum(np.floor(offset + reach).astype(int) + 1, grid.shape)
         if (high <= low).any():
             continue
-        x, y, z = ((np.arange(low[i], high[i]) - offset[i]) ** 2 for i in range(3))
-        inside = x[:, None, None] + y[:, None] + z <= reach**2
-        box = tuple(slice(a, b) for a, b in zip(low, high))
-        rdg[box][inside] = RDG_MASK_VALUE
+        box = rdg[tuple(slice(a, b) for a, b in zip(low, high))]
+        directions = _sphere()
+        for ix in range(box.shape[0]):  # one plane at a time, to save memory
+            y, z = np.meshgrid(
+                *(np.arange(low[i], high[i]) for i in (1, 2)), indexing="ij"
+            )
+            shift = np.stack([np.full(y.shape, low[0] + ix), y, z], axis=-1) - offset
+            distance = np.linalg.norm(shift, axis=-1)
+            near = distance <= reach
+            nearest = (shift[near] @ directions.T).argmax(axis=1)
+            inside = distance[near] * grid.spacing <= limits[nearest]
+            box[ix][near] = np.where(inside, RDG_MASK_VALUE, box[ix][near])
     return rdg
 
 

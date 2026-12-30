@@ -10,7 +10,7 @@ The files in `sample_outputs/` come from calculations of small, well-known molec
 | `water_dimer.out` | output of the same job, passed through `sanitize_orca_output.py` |
 | `h2o_mp2.wfn` | Gaussian 16, natural orbitals of the relaxed MP2 density |
 | `gaussian_hi_lanl2dz.wfx` | Gaussian 16, B3LYP/LANL2DZ, with the core density of iodine |
-| `ch3i_nh3_lanl2dz.wfn`, `pbme4_lanl2dz.wfn` | Gaussian 16, B3LYP-D3(BJ), optimized geometries; LANL2DZ on I and Pb, 6-31G(d) on the other atoms; no core density |
+| `ch3i_nh3_lanl2dz.wfn`, `i2_pyridine_lanl2dz.wfn`, `pbme4_lanl2dz.wfn` | Gaussian 16, B3LYP-D3(BJ), optimized geometries; LANL2DZ on I and Pb, 6-31G(d) on the other atoms; no core density |
 | `gamess_bih3_sbkjc.wfn` | GAMESS, SBKJC core potential on Bi; no core density |
 
 `test_fixture_privacy.py` checks that they name no user, machine or path.
@@ -88,29 +88,45 @@ off (`isupplyEDF = 0`), the values agree within rounding for HI, Pb(CH₃)₄, B
 deviation 2.8 × 10⁻⁵). With it, they differ near the heavy atom.
 
 The valence density alone has a maximum on a shell around the nucleus, and its zero gradient would
-give a false closed surface around Pb or Bi. The surface, the scatter plot and the masked RDG cube
-therefore leave out a sphere of 1.6 times the radius of that shell. The unmasked RDG cube and the
-sign(λ₂)ρ cube contain all values. Number of grid points on the inner side of the surface
-(spacing 0.25 bohr, margin 2 bohr), compared with Multiwfn and its core density:
+give a false closed surface around Pb, Sn or Bi. The surface, the scatter plot and the masked RDG
+cube therefore leave out the region inside that shell and a little beyond it. The window names the
+atoms and the radius after the calculation. The unmasked RDG cube and the sign(λ₂)ρ cube contain
+all values.
 
-| Molecule | Radius of the sphere (bohr) | RDG below | ρ cutoff | With core density | Without the sphere: false / missing | Plugin: false / missing |
-|---|---|---|---|---|---|---|
-| Pb(CH₃)₄ | 2.78 | 0.5 | 0.05 | 13 | 2379 / 13 | 0 / 13 |
-| | | 0.5 | 0.10 | 776 | 2432 / 154 | 6 / 724 |
-| | | 0.7 | 0.05 | 740 | 3391 / 73 | 32 / 543 |
-| BiH₃ | 2.66 | 0.5 | 0.05 | 2 | 1907 / 0 | 0 / 2 |
-| | | 0.5 | 0.10 | 436 | 2432 / 30 | 2 / 415 |
-| | | 0.7 | 0.05 | 565 | 2858 / 3 | 133 / 276 |
-| CH₃I···NH₃ | 2.40 | 0.5 | 0.05 | 72 | 17 / 0 | 17 / 0 |
-| | | 0.5 | 0.10 | 384 | 1549 / 0 | 13 / 175 |
-| | | 0.7 | 0.05 | 486 | 242 / 0 | 108 / 41 |
+The region ends between 1.45 and 1.6 times the radius of the maximum: in each direction where the RDG
+stops rising, because a contact or a bond begins there. These two numbers are empirical. They come from
+comparison with all-electron densities (ORCA, B3LYP, DKH2, SARC-DKH-TZVP on the heavy atom and
+DKH-def2-SVP on the others) at the same geometry:
 
-With a higher cutoff or isovalue, parts of the covalent bonds next to such an atom are missing. For
-correct values there, use a `.wfx` file with core density or an all-electron basis set.
+| Molecule, heavy atom | Radius of the maximum (bohr) | Error of ρ without the core at 1.0 / 1.4 / 1.6 / 2.0 times that radius |
+|---|---|---|
+| Pb(CH₃)₄, Pb | 1.74 | −79 % / −30 % / −12 % / −1 % |
+| Sn(CH₃)₄, Sn | 1.74 | −70 % / −17 % / −4 % / +2 % |
+| CH₃I···NH₃, I | 1.50 | −51 % / −6 % / +1 % / +2 % |
+| I₂–pyridine, I | 1.52 | −49 % / −5 % / +1 % / +2 % |
+| Cisplatin, Pt | 0.80 | −53 % / −12 % / −4 % / 0 % |
+
+The upper number is the smallest one that removes the whole false surface of BiH₃ (it ends at 1.59
+times the radius). With the lower one, the N···I halogen bond of I₂–pyridine stays complete; a plain
+sphere of 1.6 times the radius would have hidden 48 of its 254 grid points.
+
+The table counts the grid points on the inner side of the surface (spacing 0.20 bohr, margin 2 bohr).
+"False" points are not there with all electrons. "Hidden" points are there with all electrons and
+without the mask, but not with it.
+
+@TABLE@
+
+- With the default settings nothing real is hidden in these molecules.
+- With a higher cutoff or isovalue, real points are hidden: parts of the covalent bonds of the heavy
+  atom, and the inner side of the contacts and bonds of iodine. Without the mask, the false points
+  would be far more numerous. For correct values there, use a `.wfx` file with core density or an
+  all-electron basis set.
+- False points that remain at the default settings are at the rim of real surfaces, because the two
+  calculations differ in basis set and core potential.
 
 ### Not compared
 
-Molecules with more than 21 atoms, basis functions beyond f, the approximation with
+Molecules with more than 21 atoms, basis functions beyond f, core potentials of other elements, the approximation with
 promolecular densities (the plugin does not have it), and the appearance of the surface in
 other viewers.
 

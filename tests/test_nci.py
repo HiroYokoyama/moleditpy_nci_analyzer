@@ -636,9 +636,9 @@ def test_no_shell_around_an_atom_without_its_core(name, symbol):
     assert raw.sum() > 1000
     assert nci.isosurface_mesh(grid, isovalue=0.5, rho_cutoff=0.05) is None
     assert not (nci.scatter_data(grid, rho_cutoff=0.05)[1] < 0.5).any()
-    ((center, radius),) = grid.core_spheres
+    ((center, limits),) = grid.core_regions
     assert np.allclose(center, wfn.coords[index])
-    assert 2.6 < radius < 2.9
+    assert 2.6 < limits.max() < 2.9
 
 
 def test_masked_cube_leaves_out_missing_cores_and_raw_cube_keeps_them(tmp_path):
@@ -655,19 +655,41 @@ def test_masked_cube_leaves_out_missing_cores_and_raw_cube_keeps_them(tmp_path):
     assert low_values("raw.cube", None) == (grid.rdg < 0.5).sum() > 0
 
 
-def test_halogen_bond_of_an_atom_without_its_core_stays():
-    """The I...N surface of CH3I...NH3 lies 2.7 to 3.3 bohr from I (LANL2DZ)."""
-    wfn = load("ch3i_nh3_lanl2dz.wfn")
-    assert wfn.missing_cores() == [wfn.symbols.index("I")]
+@pytest.mark.parametrize("name", ["ch3i_nh3_lanl2dz.wfn", "i2_pyridine_lanl2dz.wfn"])
+def test_halogen_bond_of_an_atom_without_its_core_stays(name):
+    """The N...I surface begins 2.7 (CH3I...NH3) and 2.3 bohr (I2-pyridine) from I."""
+    wfn = load(name)
+    nitrogen = wfn.coords[wfn.symbols.index("N")]
+    iodine = min(
+        (wfn.coords[i] for i in wfn.missing_cores()),
+        key=lambda place: np.linalg.norm(place - nitrogen),
+    )
     grid = nci.compute_grid(wfn, spacing=0.25, margin=1.0)
-    masked = nci.masked_rdg(grid, 0.05)
-    z = grid.origin[2] + grid.spacing * np.arange(grid.shape[2])
-    between = z > wfn.coords[wfn.symbols.index("I"), 2] + 2.0
-    raw = ((grid.rdg < 0.5) & (grid.rho <= 0.05))[:, :, between]
-    assert raw.sum() > 20
-    assert ((masked[:, :, between] < 0.5) == raw).all()
+    low = nci.masked_rdg(grid, 0.05) < 0.5
+    raw = (grid.rdg < 0.5) & (grid.rho <= 0.05)
+    axis = (nitrogen - iodine) / np.linalg.norm(nitrogen - iodine)
+    points = np.stack(np.indices(grid.shape), axis=-1) * grid.spacing + grid.origin
+    along = (points - iodine) @ axis
+    apart = np.linalg.norm(points - iodine - along[..., None] * axis, axis=-1)
+    contact = (along > 2.2) & (along < 3.5) & (apart < 1.5)
+    assert (raw & contact).sum() > 20
+    assert (low & contact).sum() == (raw & contact).sum()
 
 
-def test_complete_densities_have_no_core_spheres():
+def test_complete_densities_have_no_core_regions():
     for name in ("water_dimer.wfn", "gaussian_hi_lanl2dz.wfx"):
-        assert nci.missing_core_spheres(load(name)) == ()
+        assert nci.missing_core_regions(load(name)) == ()
+
+
+def test_missing_orbitals_are_noticed():
+    """orca_2aim leaves out the weakly occupied orbitals of a CASSCF singlet."""
+    for name in ("water_dimer.wfn", "h2o_mp2.wfn", "gaussian_hi_lanl2dz.wfx"):
+        assert nci.missing_electrons_note(load(name)) == "", name
+    wfn = load("h2o_631gd.wfn")
+    wfn.occupations[-1] = 1.47
+    assert "9.47 electrons, not a whole number" in nci.missing_electrons_note(wfn)
+    # A .wfx file states the number, so a missing whole pair is noticed too.
+    wfn.alpha_electrons = wfn.beta_electrons = 5.0
+    wfn.occupations[-1] = 0.0
+    assert "8.00 electrons, but the file states 10" in nci.missing_electrons_note(wfn)
+    assert nci.validate_wavefunction(wfn) is wfn
