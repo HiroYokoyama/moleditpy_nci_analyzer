@@ -268,6 +268,11 @@ class ScatterWindow(QDialog):
                     f"{self.options['rho_cutoff']:g} a.u.\n"
                     f"# Points: {len(x)} of {grid.n_points} of the grid\n"
                 )
+                if grid.core_regions:
+                    handle.write(
+                        "# Left out: the regions without core density around "
+                        f"{len(grid.core_regions)} ECP atom(s)\n"
+                    )
                 writer = csv.writer(handle, lineterminator="\n")
                 writer.writerow(["sign_lambda2_rho", "rdg"])
                 for xv, yv in zip(x, y):

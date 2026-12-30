@@ -260,6 +260,7 @@ class NciDialog(QDialog):
         self._grid_margin = None
         self._file_stamp = None
         self._grid_file_stamp = None
+        self._electron_note = ""
         self.opening = False
         self._closing = False
 
@@ -556,16 +557,14 @@ class NciDialog(QDialog):
         self.show_molecule(expected)
         if expected is None or reload:  # a project has its own history
             self._start_history(new_document=expected is None)
+        note = nci.missing_electrons_note(wfn)
+        self._electron_note = f" Warning: {note}" if note else ""
         if missing:
             names = _format_missing_cores(wfn, missing)
-            self._ready_status = (
-                f"Warning: missing ECP core density on {names} (no EDF); "
-                "density near those atoms may be inaccurate."
-            )
+            text = f"Warning: missing ECP core density on {names} (no EDF)."
         else:
-            self._ready_status = (
-                "Press Calculate NCI Grid to compute RDG and sign(λ₂)ρ."
-            )
+            text = "Press Calculate NCI Grid to compute RDG and sign(λ₂)ρ."
+        self._ready_status = text + self._electron_note
         self.status.setText(self._ready_status)
         return True
 
@@ -759,12 +758,32 @@ class NciDialog(QDialog):
         self._grid_status = (
             f"Done{tag}: {nx} × {ny} × {nz} grid ({grid.n_points:,} points, "
             f"spacing {grid.spacing:.2f} bohr)."
+            f"{self._core_note(grid)}{self._electron_note}"
         )
         self.draw()
         if mark_modified:
             self.context.mark_project_modified()
         if self._scatter is not None and self._scatter.isVisible():
             self._scatter.set_data(self.grid, self.settings, self.path)
+
+    def _core_note(self, grid):
+        """Name the regions that the surface and the plot leave out."""
+        if not grid.core_regions:
+            return ""
+        parts = []
+        for center, limits in grid.core_regions[:4]:
+            index = int(np.linalg.norm(self.wfn.coords - center, axis=1).argmin())
+            parts.append(
+                f"{self.wfn.symbols[index] or '?'}{index + 1} "
+                f"(up to {limits.max() * BOHR_TO_ANGSTROM:.2f} Å)"
+            )
+        more = len(grid.core_regions) - len(parts)
+        if more:
+            parts.append(f"{more} more")
+        return (
+            " No core density (ECP): the surface, the scatter plot and the masked RDG "
+            f"cube leave out the region around {', '.join(parts)}."
+        )
 
     def _on_progress(self, text, frac):
         if not self._is_active_worker():

@@ -133,8 +133,8 @@ WATER = os.path.join(FOLDER, "h2o_631gd.wfn")
 MENU = "Analysis/Wavefunction/NCI Analyzer..."
 
 
-def _window_with_grid(context, qapp, path):
-    """Open *path* in the window and calculate a coarse grid with a visible surface."""
+def _window_with_grid(context, qapp, path, surface=True):
+    """Open *path* in the window and calculate a coarse grid."""
     context.menus[MENU]()
     window = context.windows[plugin.WINDOW_ID]
     if window.path != str(path):
@@ -146,7 +146,7 @@ def _window_with_grid(context, qapp, path):
     window.start_calculation()
     assert window._worker.wait(30000)
     qapp.processEvents()
-    assert "nci_surface" in context.plotter.actors
+    assert ("nci_surface" in context.plotter.actors) or not surface
     return window
 
 
@@ -1210,6 +1210,23 @@ def test_scatter_csv_tells_what_it_leaves_out(context, qapp, tmp_path, monkeypat
     window.close()
 
 
+def test_scatter_csv_names_the_ecp_regions_left_out(
+    context, qapp, tmp_path, monkeypatch
+):
+    path = tmp_path / "scatter.csv"
+    monkeypatch.setattr(
+        QtWidgets.QFileDialog, "getSaveFileName", lambda *_a: (str(path), "")
+    )
+    window = _window_with_grid(
+        context, qapp, os.path.join(FOLDER, "pbme4_lanl2dz.wfn"), surface=False
+    )
+    window.open_scatter()
+    window._scatter.export_csv()
+    text = path.read_text(encoding="utf-8")
+    assert "# Left out: the regions without core density around 1 ECP atom(s)" in text
+    window.close()
+
+
 def test_title_with_japanese_name_and_dollar_signs(context, qapp):
     from nci_analyzer import scatter_window
 
@@ -1243,3 +1260,36 @@ def test_closed_window_frees_its_memory(context, qapp):
     window.close()
     assert window.grid is None and window.wfn is None
     assert scatter.grid is None and not scatter.figure.axes
+
+
+def _calculated(context, qapp, path):
+    context.menus["Analysis/Wavefunction/NCI Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file(str(path))
+    loaded = window.status.text()
+    window.spacing_spin.setValue(0.5)
+    window.margin_spin.setValue(1.0)
+    window.start_calculation()
+    assert window._worker.wait(30000)
+    qapp.processEvents()
+    done = window.status.text()
+    window.close()
+    assert "Done" in done
+    return loaded, done
+
+
+def test_status_says_when_electrons_are_missing(context, qapp, tmp_path):
+    with open(os.path.join(FOLDER, "h2o_631gd.wfn"), encoding="utf-8") as handle:
+        head, tail = handle.read().rsplit("2.00000000", 1)
+    path = tmp_path / "part.wfn"
+    path.write_text(head + "1.46997463" + tail, encoding="utf-8")
+    for text in _calculated(context, qapp, path):
+        assert "9.47 electrons, not a whole number" in text
+
+
+def test_status_names_the_region_left_out_around_an_ecp_atom(context, qapp):
+    loaded, done = _calculated(context, qapp, os.path.join(FOLDER, "pbme4_lanl2dz.wfn"))
+    assert "missing ECP core density on Pb1" in loaded
+    assert "leave out the region around Pb1 (up to 1.49 Å)" in done
+    done = _calculated(context, qapp, os.path.join(FOLDER, "h2o_631gd.wfn"))[1]
+    assert "leave out" not in done and "Warning" not in done
