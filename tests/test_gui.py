@@ -887,3 +887,36 @@ def test_reload_of_rewritten_file_keeps_document_with_same_geometry(
     clear_all.assert_called_once()
     assert context.current_molecule.GetNumAtoms() == 6
     window.close()
+
+
+def _calculated(context, qapp, path):
+    context.menus["Analysis/Wavefunction/NCI Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file(str(path))
+    loaded = window.status.text()
+    window.spacing_spin.setValue(0.5)
+    window.margin_spin.setValue(1.0)
+    window.start_calculation()
+    assert window._worker.wait(30000)
+    qapp.processEvents()
+    done = window.status.text()
+    window.close()
+    assert "Done" in done
+    return loaded, done
+
+
+def test_status_says_when_electrons_are_missing(context, qapp, tmp_path):
+    with open(os.path.join(FOLDER, "h2o_631gd.wfn"), encoding="utf-8") as handle:
+        head, tail = handle.read().rsplit("2.00000000", 1)
+    path = tmp_path / "part.wfn"
+    path.write_text(head + "1.46997463" + tail, encoding="utf-8")
+    for text in _calculated(context, qapp, path):
+        assert "9.47 electrons, not a whole number" in text
+
+
+def test_status_names_the_region_left_out_around_an_ecp_atom(context, qapp):
+    loaded, done = _calculated(context, qapp, os.path.join(FOLDER, "pbme4_lanl2dz.wfn"))
+    assert "missing ECP core density on Pb1" in loaded
+    assert "leave out the region around Pb1 (up to 1.49 Å)" in done
+    done = _calculated(context, qapp, os.path.join(FOLDER, "h2o_631gd.wfn"))[1]
+    assert "leave out" not in done and "Warning" not in done
