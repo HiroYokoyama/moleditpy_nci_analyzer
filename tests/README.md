@@ -9,6 +9,7 @@ The files in `sample_outputs/` come from calculations of small, well-known molec
 | `water_dimer.wfn`, `benzene.wfn`, `cubane.wfn`, `h2o_631gd.wfn` | ORCA 6.1.1, written by `orca_2aim` from the converged orbitals |
 | `water_dimer.out` | output of the same job, passed through `sanitize_orca_output.py` |
 | `h2o_mp2.wfn` | Gaussian 16, natural orbitals of the relaxed MP2 density |
+| `caffeine.wfn.gz` | ORCA 6.1.1, B3LYP-D3/def2-SVP, optimized; compressed |
 | `gaussian_hi_lanl2dz.wfx` | Gaussian 16, B3LYP/LANL2DZ, with the core density of iodine |
 | `ch3i_nh3_lanl2dz.wfn`, `i2_pyridine_lanl2dz.wfn`, `pbme4_lanl2dz.wfn` | Gaussian 16, B3LYP-D3(BJ), optimized geometries; LANL2DZ on I and Pb, 6-31G(d) on the other atoms; no core density |
 | `gamess_bih3_sbkjc.wfn` | GAMESS, SBKJC core potential on Bi; no core density |
@@ -16,7 +17,7 @@ The files in `sample_outputs/` come from calculations of small, well-known molec
 `test_fixture_privacy.py` checks that they name no user, machine or path.
 
 The automated tests compare with finite differences of the electron density and its
-gradient/Hessian. `test_values_printed_by_multiwfn` also compares ρ, RDG and sign(λ₂)ρ at 30
+gradient/Hessian. `test_values_printed_by_multiwfn` also compares ρ, RDG and sign(λ₂)ρ at 36
 points with single numbers printed by Multiwfn. No test needs Multiwfn itself.
 
 ## Notice: comparison with Multiwfn
@@ -48,6 +49,12 @@ every point (`RDG_maxrho = 0`, margin 3 bohr). The deviations are the largest re
 | [Mn(H₂O)₆]²⁺, sextet | PBE0/def2-SVP | ORCA | 33 × 33 × 33, 0.53 | 4.9 × 10⁻⁶ | 4.9 × 10⁻⁶ | 4.9 × 10⁻⁶ | 237 |
 | Ni(CO)₄ | PBE0/def2-SVP | ORCA | 33 × 33 × 33, 0.40 | 4.9 × 10⁻⁶ | 5.0 × 10⁻⁶ | 4.9 × 10⁻⁶ | 0 |
 | [Co(CN)₆]³⁻ | PBE/DKH-def2-SVP | ORCA | 32 × 32 × 32, 0.57 | 4.9 × 10⁻⁶ | 4.7 × 10⁻⁶ | 4.9 × 10⁻⁶ | 8 |
+| Naphthalene | B3LYP-D3/def2-SVP | ORCA | 46 × 37 × 21, 0.44 | 5.0 × 10⁻⁶ | 5.0 × 10⁻⁶ | 5.0 × 10⁻⁶ | 3 |
+| Aspirin (21 atoms) | B3LYP-D3/def2-SVP | ORCA | 42 × 37 × 23, 0.52 | 4.9 × 10⁻⁶ | 5.0 × 10⁻⁶ | 4.9 × 10⁻⁶ | 443 |
+| Benzene dimer (24 atoms) | B3LYP-D3/def2-SVP | ORCA | 39 × 33 × 27, 0.48 | 5.0 × 10⁻⁶ | 4.9 × 10⁻⁶ | 5.0 × 10⁻⁶ | 32 |
+| Caffeine (24 atoms) | B3LYP-D3/def2-SVP | ORCA | 42 × 38 × 22, 0.49 | 4.9 × 10⁻⁶ | 4.9 × 10⁻⁶ | 4.9 × 10⁻⁶ | 9 |
+| Tetraphenylporphyrin (78 atoms) | BP86/def2-SVP | ORCA | 42 × 43 × 19, 0.95 | 4.9 × 10⁻⁶ | 5.0 × 10⁻⁶ | 4.9 × 10⁻⁶ | 856 |
+| Peptide of ten alanines (112 atoms) | BLYP-D3/def2-SVP | ORCA | 37 × 31 × 30, 0.97 | 4.9 × 10⁻⁶ | 5.0 × 10⁻⁶ | 4.9 × 10⁻⁶ | 1050 |
 
 - **Other signs.** All of these points lie in the outermost tail (ρ below 5 × 10⁻⁹), where the RDG is
   at its upper limit and nothing is drawn. At 12 of them, λ₂ was calculated again with 40 digits; the
@@ -85,7 +92,7 @@ default) does.
 A `.wfn` file from a calculation with an effective core potential holds no core electrons. Multiwfn
 then adds a core density from its own library, and the plugin does not. With that library switched
 off (`isupplyEDF = 0`), the values agree within rounding for HI, Pb(CH₃)₄, BiH₃ and CH₃I···NH₃ (largest
-deviation 2.8 × 10⁻⁵). With it, they differ near the heavy atom.
+deviation 2.8 × 10⁻⁵), and for LaCl₃, GdCl₃, CeF₄ and UF₆ (PBE/def2-TZVP, 5.0 × 10⁻⁶). With it, they differ near the heavy atom.
 
 The valence density alone has a maximum on a shell around the nucleus, and its zero gradient would
 give a false closed surface around Pb, Sn or Bi. The surface, the scatter plot and the masked RDG
@@ -150,7 +157,7 @@ without the mask, but not with it.
 
 ### Not compared
 
-Molecules with more than 21 atoms, basis functions beyond f, core potentials of other elements,
+Basis functions beyond f, core potentials of other elements,
 the approximation with promolecular densities (the plugin does not have it), and the appearance
 of the surface in other viewers.
 

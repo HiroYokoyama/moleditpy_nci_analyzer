@@ -430,12 +430,19 @@ class Wavefunction:
             phi = self._orbitals(self.coords[part], 0)[0]
             rho[part] = (phi * phi) @ self.occupations
             rho[part] += self._core(self.coords[part])[0]
+        # The charge of the file is that of the ion without the replaced electrons. The
+        # orbitals left on Gd, for one, reach 5 % of its cube, so the element counts.
+        numbers = [
+            _ELEMENTS.index(symbol) if symbol in _ELEMENTS else 0
+            for symbol in self.symbols
+        ]
+        full = np.maximum(self.charges, numbers)
         return [
             k
-            for k, (symbol, charge, r) in enumerate(
-                zip(self.symbols, self.charges, rho)
+            for k, (symbol, charge, r, z) in enumerate(
+                zip(self.symbols, self.charges, rho, full)
             )
-            if (charge > 2 and r < _CORE_SHARE * charge**3)
+            if (charge > 2 and r < _CORE_SHARE * z**3)
             or (
                 0 < charge <= 2
                 and symbol not in _NO_CORE
