@@ -566,3 +566,108 @@ Alpha and Beta
     ]
     assert (53, pytest.approx(7.0)) in ecp_atoms
     assert (1, pytest.approx(1.0)) in ecp_atoms
+
+
+#: Printed by Multiwfn 3.8(dev), 8 December 2024, for the same files with
+#: RDG_maxrho = 0: point (bohr), rho, RDG, sign(lambda2)rho.
+MULTIWFN = {
+    "water_dimer.wfn": [
+        ([0.16478, -0.606268, 1.766527], 0.00354292, 1.83759, 0.00354292),
+        ([2.95478, 2.493732, 0.216527], 0.0144682, 1.52954, -0.0144682),
+        ([-2.31522, 1.563732, -0.713473], 0.0376562, 1.16629, 0.0376562),
+        ([3.26478, -2.156268, -0.713473], 0.0132745, 1.62111, -0.0132745),
+        ([-0.14522, 1.253732, 0.216527], 0.010023, 1.09198, 0.010023),
+        ([1.09478, 0.323732, -0.713473], 0.0806326, 0.975947, -0.0806326),
+    ],
+    "benzene.wfn": [
+        ([0.706676, -0.414538, 2.6], 0.00471347, 1.60615, 0.00471347),
+        ([-2.443324, 3.085462, -1.95], 0.0157359, 1.29194, -0.0157359),
+        ([4.206676, 1.335462, 1.55], 0.0117419, 1.47049, 0.0117419),
+        ([-4.893324, -1.464538, -0.55], 0.01649, 1.49192, -0.01649),
+        ([-1.393324, 3.785462, 1.9], 0.0151396, 1.32026, 0.0151396),
+        ([-1.043324, -0.414538, -0.9], 0.0609637, 0.738297, 0.0609637),
+    ],
+    "cubane.wfn": [
+        ([0.244148, -1.975852, -4.195852], 0.0047841, 1.82863, 0.0047841),
+        ([-1.975852, 4.314148, -2.715852], 0.00906752, 1.80164, -0.00906752),
+        ([-3.085852, -2.345852, -0.865852], 0.0429154, 0.867598, 0.0429154),
+        ([-4.195852, 2.834148, -2.715852], 0.0131029, 1.63181, -0.0131029),
+        ([-4.195852, -2.345852, 0.984148], 0.00625257, 1.81045, 0.00625257),
+        ([-2.715852, -2.715852, 3.204148], 0.139214, 0.732124, -0.139214),
+    ],
+    "h2o_mp2.wfn": [
+        ([-2.77, -0.290901, -0.436659], 0.00484408, 1.95986, -0.00484408),
+        ([2.75, 0.399099, 0.943341], 0.0050966, 1.9395, -0.0050966),
+        ([-0.93, -0.060901, -2.276659], 0.00786028, 1.77514, 0.00786028),
+        ([0.91, -1.900901, -0.666659], 0.0415434, 1.15883, -0.0415434),
+        ([0.68, 0.399099, -1.586659], 0.0432873, 1.10319, 0.0432873),
+        ([-0.7, 0.169099, -0.896659], 0.174775, 0.700234, -0.174775),
+    ],
+    "gaussian_hi_lanl2dz.wfx": [
+        ([-1.9, -3.0, 1.4], 0.00320601, 1.91065, -0.00320601),
+        ([-0.36, -0.58, 5.58], 0.024009, 1.14801, -0.024009),
+        ([-1.24, -1.24, 1.18], 0.0353706, 0.815009, 0.0353706),
+        ([2.94, 1.18, 2.06], 0.00971422, 1.36654, -0.00971422),
+        ([-1.68, 1.18, 0.74], 0.0149999, 1.14638, 0.0149999),
+        ([1.4, 1.4, 3.16], 0.102566, 0.515354, -0.102566),
+    ],
+}
+
+
+@pytest.mark.parametrize("name", MULTIWFN)
+def test_values_printed_by_multiwfn(name):
+    points, rho, rdg, sl2 = zip(*MULTIWFN[name])
+    result = nci.evaluate_points(load(name), np.array(points))
+    for ours, printed in zip(result, (rho, rdg, sl2)):
+        # Six significant digits are printed.
+        np.testing.assert_allclose(ours, printed, rtol=6e-6)
+
+
+@pytest.mark.parametrize(
+    "name, symbol", [("pbme4_lanl2dz.wfn", "Pb"), ("gamess_bih3_sbkjc.wfn", "Bi")]
+)
+def test_no_shell_around_an_atom_without_its_core(name, symbol):
+    """A bare valence shell (4 electrons of Pb, 5 of Bi) is no interaction."""
+    wfn = load(name)
+    index = wfn.symbols.index(symbol)
+    assert wfn.missing_cores() == [index]
+    grid = nci.compute_grid(wfn, spacing=0.25, margin=2.0)
+    raw = (grid.rdg < 0.5) & (grid.rho <= 0.05)
+    assert raw.sum() > 1000
+    assert nci.isosurface_mesh(grid, isovalue=0.5, rho_cutoff=0.05) is None
+    assert not (nci.scatter_data(grid, rho_cutoff=0.05)[1] < 0.5).any()
+    ((center, radius),) = grid.core_spheres
+    assert np.allclose(center, wfn.coords[index])
+    assert 2.6 < radius < 2.9
+
+
+def test_masked_cube_leaves_out_missing_cores_and_raw_cube_keeps_them(tmp_path):
+    wfn = load("gamess_bih3_sbkjc.wfn")
+    grid = nci.compute_grid(wfn, spacing=0.4, margin=1.0)
+
+    def low_values(name, cutoff):
+        path = tmp_path / name
+        nci.write_cube(str(path), wfn, grid, field="rdg", rho_cutoff=cutoff)
+        lines = path.read_text(encoding="utf-8").splitlines()[6 + len(wfn.symbols) :]
+        return (np.array(" ".join(lines).split(), dtype=float) < 0.5).sum()
+
+    assert low_values("masked.cube", 0.05) == 0
+    assert low_values("raw.cube", None) == (grid.rdg < 0.5).sum() > 0
+
+
+def test_halogen_bond_of_an_atom_without_its_core_stays():
+    """The I...N surface of CH3I...NH3 lies 2.7 to 3.3 bohr from I (LANL2DZ)."""
+    wfn = load("ch3i_nh3_lanl2dz.wfn")
+    assert wfn.missing_cores() == [wfn.symbols.index("I")]
+    grid = nci.compute_grid(wfn, spacing=0.25, margin=1.0)
+    masked = nci.masked_rdg(grid, 0.05)
+    z = grid.origin[2] + grid.spacing * np.arange(grid.shape[2])
+    between = z > wfn.coords[wfn.symbols.index("I"), 2] + 2.0
+    raw = ((grid.rdg < 0.5) & (grid.rho <= 0.05))[:, :, between]
+    assert raw.sum() > 20
+    assert ((masked[:, :, between] < 0.5) == raw).all()
+
+
+def test_complete_densities_have_no_core_spheres():
+    for name in ("water_dimer.wfn", "gaussian_hi_lanl2dz.wfx"):
+        assert nci.missing_core_spheres(load(name)) == ()

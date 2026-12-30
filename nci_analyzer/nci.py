@@ -44,6 +44,12 @@ _THREADS = min(4, max(1, os.cpu_count() or 1))
 #: cap is a guard against the multi-GB allocation an unchecked fine
 #: grid would request, not a guarantee of fitting in low memory.
 MAX_GRID_POINTS = 32_000_000
+#: Search range (bohr) for the maximum of the valence density around an atom
+#: whose core electrons are not in the file.
+_CORE_SEARCH = 2.5
+#: The missing core density no longer matters beyond this multiple of the radius
+#: of that maximum (see tests/README.md).
+_CORE_REACH = 1.6
 
 
 def validate_wavefunction(wfn):
@@ -87,6 +93,8 @@ class NciGrid:
     rho: np.ndarray  # shape (nx, ny, nz)
     rdg: np.ndarray  # shape (nx, ny, nz)
     sign_lambda2_rho: np.ndarray  # shape (nx, ny, nz)
+    #: (center, radius) in bohr around atoms without core density
+    core_spheres: tuple = ()
     version: str = PLUGIN_VERSION
 
     @property
@@ -235,17 +243,72 @@ def compute_grid(wfn, spacing=0.20, margin=3.0, progress=None, cancelled=None):
         rho=rho_grid,
         rdg=rdg_grid,
         sign_lambda2_rho=sl2_grid,
+        core_spheres=missing_core_spheres(wfn),
     )
+
+
+def missing_core_spheres(wfn):
+    """Spheres (center, radius) in bohr where the density lacks an ECP core.
+
+    Without the core, the density of the valence electrons has a maximum on a
+    shell around the nucleus. Its gradient vanishes there, which would give a
+    closed RDG surface around the atom that the complete density does not have.
+    """
+    missing = wfn.missing_cores()
+    if not missing:
+        return ()
+    steps = np.array([-1.0, 0.0, 1.0])
+    directions = np.stack(np.meshgrid(steps, steps, steps), axis=-1).reshape(-1, 3)
+    directions = directions[np.abs(directions).sum(axis=1) > 0]
+    directions /= np.linalg.norm(directions, axis=1)[:, None]
+    radii = np.arange(0.0, _CORE_SEARCH, 0.02)
+    spheres = []
+    for index in missing:
+        center = wfn.coords[index]
+        rays = center + radii[:, None, None] * directions
+        rho = wfn.density(rays.reshape(-1, 3)).reshape(len(radii), -1)
+        peak = (rho[1:-1] > rho[:-2]) & (rho[1:-1] >= rho[2:]) & (rho[1:-1] > 1e-3)
+        found = peak.any(axis=0)
+        # A shell is there in most directions. Fewer maxima are those of neighbours,
+        # as around a cation without valence electrons.
+        if 2 * found.sum() <= len(directions):
+            continue
+        first = radii[1:-1][peak.argmax(axis=0)[found]].min()
+        spheres.append((center.copy(), float(_CORE_REACH * first)))
+    return tuple(spheres)
+
+
+def _mask_cores(rdg, grid):
+    """Set *rdg* to RDG_MASK_VALUE in the core spheres of *grid*, in place."""
+    for center, radius in grid.core_spheres:
+        offset = (center - grid.origin) / grid.spacing
+        reach = radius / grid.spacing
+        low = np.maximum(np.ceil(offset - reach).astype(int), 0)
+        high = np.minimum(np.floor(offset + reach).astype(int) + 1, grid.shape)
+        if (high <= low).any():
+            continue
+        x, y, z = ((np.arange(low[i], high[i]) - offset[i]) ** 2 for i in range(3))
+        inside = x[:, None, None] + y[:, None] + z <= reach**2
+        box = tuple(slice(a, b) for a, b in zip(low, high))
+        rdg[box][inside] = RDG_MASK_VALUE
+    return rdg
+
+
+def masked_rdg(grid, rho_cutoff):
+    """RDG of *grid* without regions above *rho_cutoff* and without missing cores."""
+    values = np.where(grid.rho <= float(rho_cutoff), grid.rdg, RDG_MASK_VALUE)
+    return _mask_cores(values, grid)
 
 
 def scatter_data(grid, x_range=(-0.05, 0.05), y_max=2.0, rho_cutoff=None):
     """Return (sign_lambda2_rho, rdg) 1D arrays filtered for 2D NCI scatter plots."""
     x_lo, x_hi = sorted((float(x_range[0]), float(x_range[1])))
     x = grid.sign_lambda2_rho.ravel()
-    y = grid.rdg.ravel()
+    if rho_cutoff is None:
+        y = grid.rdg.ravel()
+    else:
+        y = masked_rdg(grid, rho_cutoff).ravel()
     mask = (x >= x_lo) & (x <= x_hi) & (y <= float(y_max)) & (y < RDG_MASK_VALUE)
-    if rho_cutoff is not None:
-        mask &= grid.rho.ravel() <= float(rho_cutoff)
     return x[mask], y[mask]
 
 
@@ -253,7 +316,8 @@ def isosurface_mesh(grid, isovalue=0.5, rho_cutoff=0.05, smooth=True):
     """Build a PyVista PolyData RDG isosurface colored by sign(lambda2)*rho (Angstrom).
 
     Points with rho > *rho_cutoff* are masked out (RDG = RDG_MASK_VALUE) so covalent
-    bonds are not drawn as non-covalent interaction surfaces.
+    bonds are not drawn as non-covalent interaction surfaces. So are the points
+    around atoms whose core electrons are not in the file.
     Returns None if the isosurface is empty.
     """
     iso = float(isovalue)
@@ -261,13 +325,12 @@ def isosurface_mesh(grid, isovalue=0.5, rho_cutoff=0.05, smooth=True):
         return None
     import pyvista as pv
 
-    masked_rdg = np.where(grid.rho <= float(rho_cutoff), grid.rdg, RDG_MASK_VALUE)
     vol = pv.ImageData(
         dimensions=grid.shape,
         spacing=(grid.spacing * BOHR_TO_ANGSTROM,) * 3,
         origin=tuple(grid.origin * BOHR_TO_ANGSTROM),
     )
-    vol.point_data["rdg"] = masked_rdg.ravel(order="F")
+    vol.point_data["rdg"] = masked_rdg(grid, rho_cutoff).ravel(order="F")
     vol.point_data["sign_lambda2_rho"] = grid.sign_lambda2_rho.ravel(order="F")
     surf = vol.contour([iso], scalars="rdg")
     if surf.n_points == 0 or surf.n_cells == 0:
@@ -282,8 +345,8 @@ def write_cube(path, wfn, grid, field="rdg", rho_cutoff=None):
 
     Coordinates, origin, and voxel step vectors are written in Bohr.
     When *field* is ``'rdg'`` and *rho_cutoff* is provided, points with
-    ``rho > rho_cutoff`` are masked with ``RDG_MASK_VALUE`` to match the
-    3D isosurface.
+    ``rho > rho_cutoff`` and those around atoms without core density are masked
+    with ``RDG_MASK_VALUE`` to match the 3D isosurface.
     """
     fields = {
         "rdg": grid.rdg,
@@ -299,7 +362,7 @@ def write_cube(path, wfn, grid, field="rdg", rho_cutoff=None):
         cutoff = float(rho_cutoff)
         if not math.isfinite(cutoff) or cutoff < 0.0:
             raise ValueError("rho_cutoff must be finite and non-negative.")
-        values = np.where(grid.rho <= cutoff, values, RDG_MASK_VALUE)
+        values = masked_rdg(grid, cutoff)
     nx, ny, nz = grid.shape
     ox, oy, oz = (float(v) for v in grid.origin)
     step = float(grid.spacing)

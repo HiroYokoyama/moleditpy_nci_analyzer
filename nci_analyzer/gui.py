@@ -534,7 +534,8 @@ class NciDialog(QDialog):
             names = _format_missing_cores(wfn, missing)
             self.status.setText(
                 f"Warning: missing ECP core density on {names} (no EDF); "
-                "density near those atoms may be inaccurate."
+                "the RDG surface and the scatter plot leave out the region "
+                "of the missing core."
             )
         else:
             self.status.setText(
