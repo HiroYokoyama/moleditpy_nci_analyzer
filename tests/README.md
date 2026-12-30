@@ -114,7 +114,31 @@ The table counts the grid points on the inner side of the surface (spacing 0.20 
 "False" points are not there with all electrons. "Hidden" points are there with all electrons and
 without the mask, but not with it.
 
-@TABLE@
+| Molecule (LANL2DZ on the heavy atom) | RDG below | ρ cutoff | Points, all electrons | False without / with the mask | Hidden by the mask |
+|---|---|---|---|---|---|
+| Pb(CH₃)₄ | 0.5 | 0.05 | 11 | 4592 / 0 | 0 |
+|  | 0.5 | 0.10 | 1516 | 4698 / 1 | 1142 |
+|  | 0.7 | 0.05 | 1218 | 6733 / 20 | 833 |
+| Sn(CH₃)₄ | 0.5 | 0.05 | 0 | 4130 / 0 | 0 |
+|  | 0.5 | 0.10 | 1547 | 4129 / 0 | 1242 |
+|  | 0.7 | 0.05 | 1272 | 6102 / 47 | 1087 |
+| CH₃I···NH₃ | 0.5 | 0.05 | 138 | 50 / 40 | 0 |
+|  | 0.5 | 0.10 | 676 | 3096 / 52 | 251 |
+|  | 0.7 | 0.05 | 800 | 601 / 279 | 36 |
+| I₂–pyridine | 0.5 | 0.05 | 943 | 210 / 156 | 0 |
+|  | 0.5 | 0.10 | 1294 | 6265 / 46 | 232 |
+|  | 0.7 | 0.05 | 2495 | 1263 / 420 | 183 |
+| Cisplatin | 0.5 | 0.05 | 388 | 94 / 94 | 0 |
+|  | 0.5 | 0.10 | 1570 | 121 / 121 | 0 |
+|  | 0.7 | 0.05 | 2196 | 225 / 225 | 0 |
+| Ferrocene ¹ | 0.5 | 0.05 | 459 | 104 / 104 | 0 |
+|  | 0.5 | 0.10 | 3721 | 100 / 100 | 0 |
+|  | 0.7 | 0.05 | 2779 | 1361 / 1361 | 0 |
+| Ni(CO)₄ ¹ | 0.5 | 0.05 | 12 | 0 / 0 | 0 |
+|  | 0.5 | 0.10 | 951 | 66 / 66 | 0 |
+|  | 0.7 | 0.05 | 2097 | 1449 / 1449 | 0 |
+
+¹ All-electron reference PBE0/def2-SVP.
 
 - With the default settings nothing real is hidden in these molecules.
 - With a higher cutoff or isovalue, real points are hidden: parts of the covalent bonds of the heavy
@@ -126,9 +150,9 @@ without the mask, but not with it.
 
 ### Not compared
 
-Molecules with more than 21 atoms, basis functions beyond f, core potentials of other elements, the approximation with
-promolecular densities (the plugin does not have it), and the appearance of the surface in
-other viewers.
+Molecules with more than 21 atoms, basis functions beyond f, core potentials of other elements,
+the approximation with promolecular densities (the plugin does not have it), and the appearance
+of the surface in other viewers.
 
 Multiwfn asks to be cited wherever it is used:
 
