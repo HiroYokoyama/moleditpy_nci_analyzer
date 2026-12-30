@@ -41,8 +41,9 @@ LGPL-3.0-or-later. See [LICENSE](LICENSE) and [LICENSING.md](LICENSING.md).
 ## Verification
 
 ρ, RDG and sign(λ₂)ρ were compared with Multiwfn 3.8(dev), update of 8 December 2024, at every
-point of the same grid for 15 wavefunctions from ORCA and Gaussian: closed and open shells, MP2
-densities, HI with an effective core potential, and seven transition-metal and actinide complexes.
+point of the same grid for 25 wavefunctions, mostly from ORCA and Gaussian: closed and open shells, MP2
+densities, molecules of up to 112 atoms, HI and four f-block compounds with an effective core
+potential, and seven transition-metal and actinide complexes.
 All values agree within the six digits that Multiwfn prints (5 × 10⁻⁶) where ρ > 10⁻⁵. The surfaces,
 their colours and the scatter plots are the same as those from its cube files.
 Near heavy atoms whose core electrons are not in the file, the values differ from Multiwfn, which

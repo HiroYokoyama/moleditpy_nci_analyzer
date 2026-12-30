@@ -29,7 +29,10 @@ RDG_MASK_VALUE = 100.0
 _MIN_RHO = 1e-12
 #: Natural orbitals of a relaxed correlated density (MP2, CC) can have slightly
 #: negative occupations. They belong to the density and are used as they are.
-_MIN_OCCUPATION = -0.1
+#: Spin-contaminated UMP2 densities reach about -0.25; far below, the file is wrong.
+_MIN_OCCUPATION = -0.5
+#: A lower occupation than this one gets a note; it is still used unchanged.
+_UNUSUAL_OCCUPATION = -0.1
 _CHUNK = 4096
 _THREADS = min(4, max(1, os.cpu_count() or 1))
 #: Upper bound on grid points. The grid retains three float64 arrays
@@ -88,8 +91,20 @@ def validate_wavefunction(wfn):
     return wfn
 
 
+def _occupation_note(wfn):
+    """Say that the file holds an unusually negative occupation, or return ""."""
+    lowest = float(wfn.occupations.min(initial=0.0))
+    if lowest >= _UNUSUAL_OCCUPATION:
+        return ""
+    return (
+        f"The file has a natural occupation of {lowest:.2f}. That is typical of a relaxed "
+        "density of a spin-contaminated reference such as UHF, so the density "
+        "may be poor."
+    )
+
+
 def missing_electrons_note(wfn):
-    """Say that occupied orbitals are missing from the file, or return ""."""
+    """Say why the density of the file is doubtful, or return ""."""
     total = wfn.electrons
     if wfn.alpha_electrons is not None and wfn.beta_electrons is not None:
         stated = wfn.alpha_electrons + wfn.beta_electrons
@@ -107,7 +122,7 @@ def missing_electrons_note(wfn):
             f"The orbitals hold {total:.2f} electrons, not a whole number: the file "
             "may lack occupied orbitals, so the density and all results may be wrong."
         )
-    return ""
+    return _occupation_note(wfn)
 
 
 @dataclass

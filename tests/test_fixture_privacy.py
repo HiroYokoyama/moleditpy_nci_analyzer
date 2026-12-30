@@ -1,5 +1,6 @@
 """The sample outputs must not say who ran them, or where."""
 
+import gzip
 import os
 import re
 
@@ -19,7 +20,8 @@ FORBIDDEN = {
 
 @pytest.mark.parametrize("name", sorted(os.listdir(FOLDER)))
 def test_no_identifying_text(name):
-    with open(os.path.join(FOLDER, name), encoding="utf-8") as handle:
+    opened = gzip.open if name.endswith(".gz") else open
+    with opened(os.path.join(FOLDER, name), "rt", encoding="utf-8") as handle:
         text = handle.read()
     for label, pattern in FORBIDDEN.items():
         assert re.search(pattern, text, re.MULTILINE) is None, label

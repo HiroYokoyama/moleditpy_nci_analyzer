@@ -1,17 +1,21 @@
 """Unit tests for NCI / RDG grid evaluation, scatter filtering, and isosurfaces."""
 
+import gzip
 import os
 
 import numpy as np
 import pytest
 
 from nci_analyzer import nci, settings
-from nci_analyzer.wavefunction import read_wfn
+from nci_analyzer.wavefunction import parse_wfn, read_wfn
 
 FOLDER = os.path.join(os.path.dirname(__file__), "sample_outputs")
 
 
 def load(name):
+    if name.endswith(".gz"):
+        with gzip.open(os.path.join(FOLDER, name), "rt") as handle:
+            return parse_wfn(handle.read())
     return read_wfn(os.path.join(FOLDER, name))
 
 
@@ -262,9 +266,18 @@ def test_points_of_negative_density_are_masked():
     assert rdg[1] == nci.RDG_MASK_VALUE
     assert sl2[1] == 0.0
 
-    wfn.occupations[1] = -0.11
+    wfn.occupations[1] = -0.51
     with pytest.raises(WfnError, match="negative orbital occupation"):
         nci.validate_wavefunction(wfn)
+
+
+def test_occupations_of_a_spin_contaminated_density_are_accepted_with_a_note():
+    # UMP2 of the pyridine cation reaches -0.25 with a whole number of electrons.
+    wfn = load("h2o_mp2.wfn")
+    assert nci.missing_electrons_note(wfn) == ""
+    wfn.occupations[[0, -1]] += (0.25, -0.25)
+    assert nci.validate_wavefunction(wfn) is wfn
+    assert "occupation of -0.25" in nci.missing_electrons_note(wfn)
 
 
 def test_validate_wavefunction_rejects_empty_structures():
@@ -571,6 +584,14 @@ Alpha and Beta
 #: Printed by Multiwfn 3.8(dev), 8 December 2024, for the same files with
 #: RDG_maxrho = 0: point (bohr), rho, RDG, sign(lambda2)rho.
 MULTIWFN = {
+    "caffeine.wfn.gz": [
+        ([3.763165, -3.538216, 1.942831], 0.00368535, 2.0083, -0.00368535),
+        ([-0.156835, -2.558216, -0.997169], 0.176517, 0.398623, -0.176517),
+        ([7.193165, 1.851784, -0.507169], 0.00801936, 1.71208, -0.00801936),
+        ([-0.646835, -4.028216, -1.487169], 0.0370006, 1.02359, 0.0370006),
+        ([-5.056835, -3.538216, -0.017169], 0.18781, 0.408599, 0.18781),
+        ([-7.016835, -0.108216, -0.997169], 0.0851221, 1.01995, -0.0851221),
+    ],
     "water_dimer.wfn": [
         ([0.16478, -0.606268, 1.766527], 0.00354292, 1.83759, 0.00354292),
         ([2.95478, 2.493732, 0.216527], 0.0144682, 1.52954, -0.0144682),
