@@ -15,9 +15,12 @@ reduced density gradient RDG(r) and sign(λ₂)ρ(r)
 on a 3D grid, renders color-mapped RDG isosurfaces in the 3D viewer, and plots
 interactive 2D RDG vs. sign(λ₂)ρ scatter diagrams.
 
-![NCI 3D isosurface of the water dimer](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_nci_analyzer/main/img/nci_3d.png)
+![NCI 3D isosurface of two stacked adenine–thymine pairs](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_nci_analyzer/main/img/nci_3d.png)
 
-![NCI 2D scatter plot of the water dimer](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_nci_analyzer/main/img/nci_scatter.png)
+![NCI 2D scatter plot of two stacked adenine–thymine pairs](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_nci_analyzer/main/img/nci_scatter.png)
+
+The pictures show [`examples/adenine_thymine_stack.wfn`](examples/adenine_thymine_stack.wfn): two stacked
+adenine–thymine pairs (methylated, 72 atoms), B3LYP-D3(BJ)/def2-SVP on an r2SCAN-3c geometry, calculated with ORCA.
 
 ## Usage
 
