@@ -38,6 +38,13 @@ def _current_wfn_file(context):
     return None
 
 
+def _same_file(first, second):
+    """Whether two paths name the same file."""
+    return bool(first and second) and os.path.normcase(
+        os.path.abspath(first)
+    ) == os.path.normcase(os.path.abspath(second))
+
+
 def _open_window(context, auto_load=False):
     """Show the window, reusing an open one."""
     from .gui import NciDialog, discard
@@ -56,19 +63,22 @@ def _open_window(context, auto_load=False):
     window.show()
     window.raise_()
     window.activateWindow()
-    if auto_load and not window.path:
+    if auto_load:
         current = _current_wfn_file(context)
-        if current:
-            window.load_file(current)
+        if current and not _same_file(current, window.path):
+            window.load_file(current, reload=True)
             if window.path == current and hasattr(context, "set_current_file"):
                 context.set_current_file(current)
     return window
 
 
 def _find_file(path, project):
-    """*path*, or the file of that name beside *project*, or None."""
+    """The file of that name beside *project*, or *path*, or None.
+
+    A copied project must not read the file of the folder it was copied from.
+    """
     beside = os.path.join(os.path.dirname(project or ""), ntpath.basename(path))
-    for candidate in (path, beside if project else ""):
+    for candidate in (beside if project else "", path):
         if candidate and os.path.isfile(candidate):
             return candidate
     return None
@@ -76,8 +86,10 @@ def _find_file(path, project):
 
 def initialize(context):
     """Register the menu entry, project handlers and reset handler."""
+    unread = {}  # what a project holds while its wavefunction file cannot be used
 
     def handle_reset():
+        unread.clear()
         window = context.get_window(WINDOW_ID)
         try:
             if window is not None and not window.opening:
@@ -88,28 +100,39 @@ def initialize(context):
     def save_state():
         window = context.get_window(WINDOW_ID)
         try:
-            return window.state_for_project() if window is not None else {}
+            state = window.state_for_project() if window is not None else {}
         except RuntimeError:
-            return {}
+            state = {}
+        if not state and unread:
+            from .gui import same_geometry
+
+            if same_geometry(unread["molecule"], context.current_molecule):
+                return unread["state"]
+        return state
 
     def load_state(state):
+        unread.clear()
         path = state.get("wfn") if isinstance(state, dict) else None
         if not isinstance(path, str) or not path:
             return
         from PySide6.QtCore import QTimer
 
-        QTimer.singleShot(0, lambda: reopen(path, state.get("options")))
+        QTimer.singleShot(0, lambda: reopen(path, state))
 
-    def reopen(path, options):
-        if context.current_molecule is None:
+    def reopen(path, state):
+        molecule = context.current_molecule
+        if molecule is None:
             return
+        # Saving the project again must not lose the entry if the file is not usable.
+        unread.update(state=state, molecule=type(molecule)(molecule))
         found = _find_file(path, context.get_current_file())
         if found is None:
             context.show_status_message(
                 f"NCI Analyzer: {ntpath.basename(path)} was not found."
             )
             return
-        _open_window(context).restore(found, options)
+        if _open_window(context).restore(found, state.get("options")):
+            unread.clear()
 
     context.register_save_handler(save_state)
     context.register_load_handler(load_state)

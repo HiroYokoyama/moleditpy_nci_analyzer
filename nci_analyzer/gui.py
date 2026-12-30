@@ -26,18 +26,12 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from . import nci, settings
+from . import _same_file, nci, settings
 from .scatter_window import ScatterWindow
 from .wavefunction import BOHR_TO_ANGSTROM, WfnError, read_wfn
 
 _LOG = logging.getLogger(__name__)
 _OVERLAY = "nci_surface"
-_HOST_MARKS = {
-    "selection_highlight",
-    "measurement_labels",
-    "move_group_highlight",
-    "move_selected_atoms_highlight",
-}
 _SAME_ATOM = 0.01  # Angstrom
 _SURFACE_KEYS = frozenset(
     {
@@ -117,6 +111,8 @@ def build_molecule(wfn):
         atomic_nums.append(atomic_num)
         atom = Chem.Atom(atomic_num)
         atom.SetNoImplicit(True)
+        if atomic_num == 1:
+            atom.SetIsotope({"D": 2, "T": 3}.get(symbol, 0))
         mol.AddAtom(atom)
     coords_ang = wfn.coords * BOHR_TO_ANGSTROM
     conf = Chem.Conformer(len(atomic_nums))
@@ -173,17 +169,20 @@ def share_molecule(context, mol):
     context.current_molecule = mol
 
 
-def same_geometry(first, second):
-    """Whether two RDKit molecules have the same elements at the same positions."""
+def same_elements(first, second):
+    """Whether two RDKit molecules have the same elements in the same order."""
     if first is None or second is None:
         return False
-    if first.GetNumAtoms() != second.GetNumAtoms():
+    return [a.GetAtomicNum() for a in first.GetAtoms()] == [
+        a.GetAtomicNum() for a in second.GetAtoms()
+    ]
+
+
+def same_geometry(first, second):
+    """Whether two RDKit molecules have the same elements at the same positions."""
+    if not same_elements(first, second):
         return False
     if first.GetNumConformers() == 0 or second.GetNumConformers() == 0:
-        return False
-    if [a.GetAtomicNum() for a in first.GetAtoms()] != [
-        a.GetAtomicNum() for a in second.GetAtoms()
-    ]:
         return False
     c1 = np.array(first.GetConformer().GetPositions())
     c2 = np.array(second.GetConformer().GetPositions())
@@ -249,8 +248,12 @@ class NciDialog(QDialog):
         self.path = ""
         self.grid = None
         self._molecule = None
-        self._molecule_actors = {}
-        self._tracked_host = False
+        self._actor = None  # the surface as drawn last; None if there is none
+        self._moved = False  # the atoms are not at the geometry of the file
+        self._host_file = None  # the current file of the host at the last look
+        self._other = None  # a wavefunction file the host opened after this one
+        self._grid_status = ""
+        self._ready_status = ""
         self._worker = None
         self._abandoned_workers = []
         self._scatter = None
@@ -410,6 +413,12 @@ class NciDialog(QDialog):
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
 
+        for spin in self.findChildren(QDoubleSpinBox):
+            # Take a number when it is complete, not after each typed digit.
+            spin.setKeyboardTracking(False)
+        for spin in (self.spacing_spin, self.margin_spin):
+            spin.valueChanged.connect(self._mark_modified)
+
     def _on_color_range(self):
         cmin, cmax = self.cmin_spin.value(), self.cmax_spin.value()
         if cmin >= cmax:
@@ -440,9 +449,22 @@ class NciDialog(QDialog):
                 self.cmax_spin.blockSignals(False)
         self.change_settings({"color_min": cmin, "color_max": cmax})
 
+    def _mark_modified(self, *_args):
+        """Tell the host that the project would now be saved differently."""
+        if self.state_for_project():
+            self.context.mark_project_modified()
+
+    def _update_settings(self, patch):
+        """Take *patch* over, keep it as the user's defaults, return the changed keys."""
+        old = self.settings
+        self.settings = settings.sanitize({**old, **patch})
+        changed = {key for key in self.settings if self.settings[key] != old[key]}
+        settings.save_changes(self.settings, changed)
+        return changed
+
     def change_settings(self, patch):
-        self.settings = settings.sanitize({**self.settings, **patch})
-        settings.save_settings(self.settings)
+        if self._update_settings(patch):
+            self._mark_modified()
         if self.grid is not None:
             if _SURFACE_KEYS.intersection(patch):
                 self.draw()
@@ -503,6 +525,8 @@ class NciDialog(QDialog):
             return False
         self.close_scatter()
         self.clear_overlay()
+        self._moved, self._other, self._host_file = False, None, None
+        self._grid_status = ""
         self.wfn = wfn
         self.path = path
         self._file_stamp = stamp
@@ -530,17 +554,38 @@ class NciDialog(QDialog):
             )
         self.file_label.setToolTip(path)
         self.show_molecule(expected)
+        if expected is None or reload:  # a project has its own history
+            self._start_history(new_document=expected is None)
         if missing:
             names = _format_missing_cores(wfn, missing)
-            self.status.setText(
+            self._ready_status = (
                 f"Warning: missing ECP core density on {names} (no EDF); "
                 "density near those atoms may be inaccurate."
             )
         else:
-            self.status.setText(
+            self._ready_status = (
                 "Press Calculate NCI Grid to compute RDG and sign(λ₂)ρ."
             )
+        self.status.setText(self._ready_status)
         return True
+
+    def _start_history(self, new_document):
+        """Make the molecule the first undo state, so that Undo does not empty the host.
+
+        In a document that was there before, only if the user has no steps to undo.
+        """
+        host = self.context.get_main_window()
+        if host is None:
+            return
+        actions = host.edit_actions_manager
+        unsaved = False
+        if not new_document:
+            if len(actions.undo_stack) > 1 or actions.redo_stack:
+                return
+            unsaved = host.state_manager.has_unsaved_changes
+        actions.reset_history()
+        host.set_has_unsaved_changes(unsaved)
+        host.state_manager.update_window_title()
 
     def show_molecule(self, present=None):
         from rdkit import Chem
@@ -552,42 +597,9 @@ class NciDialog(QDialog):
             share_molecule(self.context, shown)
         else:
             self.context.draw_molecule_3d(shown)
-        self.note_molecule_actors()
         self.timer.start()
         self.context.enter_3d_viewer_mode()
         self.context.reset_3d_camera()
-
-    def _host_actors(self):
-        plotter = self.context.plotter
-        if plotter is None:
-            return {}
-        scalar_bars = getattr(plotter, "scalar_bars", None)
-        own_bar = None
-        if scalar_bars is not None:
-            try:
-                if "sign_lambda2_rho" in scalar_bars:
-                    own_bar = scalar_bars["sign_lambda2_rho"]
-            except (TypeError, KeyError):
-                own_bar = None
-        return {
-            name: actor
-            for name, actor in plotter.actors.items()
-            if name != _OVERLAY
-            and name not in _HOST_MARKS
-            and (own_bar is None or actor is not own_bar)
-        }
-
-    def note_molecule_actors(self):
-        self._molecule_actors = dict(self._host_actors())
-        self._tracked_host = True
-
-    def host_has_redrawn(self):
-        if not self._tracked_host:
-            return False
-        now = self._host_actors()
-        return set(now) != set(self._molecule_actors) or any(
-            now[k] is not self._molecule_actors[k] for k in now
-        )
 
     def is_shown(self):
         current = self.context.current_molecule
@@ -601,7 +613,7 @@ class NciDialog(QDialog):
         if self.wfn is None:
             self.timer.stop()
             return
-        if not self.is_shown():
+        if not same_elements(self._molecule, self.context.current_molecule):
             self._stop_worker()
             self.clear_overlay()
             self.close_scatter()
@@ -612,8 +624,6 @@ class NciDialog(QDialog):
             self._file_stamp = None
             self._grid_file_stamp = None
             self._molecule = None
-            self._molecule_actors = {}
-            self._tracked_host = False
             self.calc_button.setEnabled(False)
             self.scatter_button.setEnabled(False)
             self.cube_button.setEnabled(False)
@@ -622,26 +632,68 @@ class NciDialog(QDialog):
             self.timer.stop()
             self.status.setText("Another molecule is shown; NCI results cleared.")
             return
-        if self.host_has_redrawn():
-            self.note_molecule_actors()
-            if self.grid is not None:
+        moved, other = not self.is_shown(), self._other_wavefunction()
+        if (moved, other) != (self._moved, self._other):
+            self._moved, self._other = moved, other
+            self.draw()
+        elif self._actor is not None and self.context.plotter is not None:
+            # Only the own surface counts: other analyzers redraw theirs as well.
+            if self.context.plotter.actors.get(_OVERLAY) is not self._actor:
                 self.draw()
 
+    def _other_wavefunction(self):
+        """Another wavefunction file that the host has open by now, or None.
+
+        It stays the other one when the document is then saved as a project.
+        """
+        path = self.context.get_current_file()
+        if path == self._host_file:
+            return self._other
+        self._host_file = path
+        if (
+            not isinstance(path, str)
+            or os.path.splitext(path)[1].lower() not in (".wfn", ".wfx")
+            or not os.path.isfile(path)
+        ):
+            return self._other
+        return None if _same_file(path, self.path) else path
+
+    def _hidden_reason(self):
+        """Why the result does not belong to the molecule shown, or ""."""
+        name = os.path.basename(self.path or "")
+        if self._other:
+            other = os.path.basename(self._other)
+            return (
+                f"MoleditPy now shows {other}; this window still holds {name}, so its "
+                "surface is hidden. Choose NCI Analyzer in the menu to load "
+                f"{other}."
+            )
+        if self._moved:
+            return (
+                f"The atoms are not where {name} has them, so its NCI surface is "
+                "hidden. Undo brings it back."
+            )
+        return ""
+
     def start_calculation(self):
+        self.follow_host()
         if self.wfn is None or self._worker is not None:
             return
+        if self._hidden_reason():
+            self.status.setText(self._hidden_reason())
+            return
+        for spin in (self.spacing_spin, self.margin_spin):
+            spin.interpretText()  # a button need not take the focus from the box
         spacing = self.spacing_spin.value()
         margin = self.margin_spin.value()
-        self.settings = settings.sanitize(
-            {**self.settings, "grid_spacing": spacing, "grid_margin": margin}
-        )
-        settings.save_settings(self.settings)
+        self._update_settings({"grid_spacing": spacing, "grid_margin": margin})
 
         # The file may have been rewritten externally since it was loaded;
         # the in-memory wavefunction (and any grid from it) would be stale.
+        # A file that is gone (moved, or its drive is) changes nothing.
         if (
             self.path
-            and _file_stamp(self.path) != self._file_stamp
+            and _file_stamp(self.path) not in (None, self._file_stamp)
             and not self.load_file(self.path, reload=True)
         ):
             # The file on disk no longer matches the loaded wavefunction,
@@ -704,7 +756,7 @@ class NciDialog(QDialog):
         self.scatter_button.setEnabled(True)
         self.cube_button.setEnabled(True)
         nx, ny, nz = grid.shape
-        self.status.setText(
+        self._grid_status = (
             f"Done{tag}: {nx} × {ny} × {nz} grid ({grid.n_points:,} points, "
             f"spacing {grid.spacing:.2f} bohr)."
         )
@@ -786,6 +838,7 @@ class NciDialog(QDialog):
             self.cancel_button.setEnabled(False)
 
     def clear_overlay(self):
+        self._actor = None
         plotter = self.context.plotter
         if plotter is not None:
             try:
@@ -798,10 +851,14 @@ class NciDialog(QDialog):
         plotter = self.context.plotter
         if plotter is None:
             return
+        self._actor = None
+        status = self._grid_status or self._ready_status
         try:
             plotter.remove_actor(_OVERLAY, render=False)
-            if self.grid is None or not self.settings["show_surface"]:
+            hidden = self._hidden_reason()
+            if hidden or self.grid is None or not self.settings["show_surface"]:
                 plotter.render()
+                self.status.setText(hidden or status)
                 return
             mesh = nci.isosurface_mesh(
                 self.grid,
@@ -821,11 +878,19 @@ class NciDialog(QDialog):
                     reset_camera=False,
                     render=False,
                 )
+                self._actor = plotter.actors.get(_OVERLAY)
+            else:
+                status += (
+                    f" No RDG = {self.settings['isovalue']:.2f} surface where ρ is up "
+                    f"to {self.settings['rho_cutoff']:g} a.u."
+                )
             plotter.render()
+            self.status.setText(status)
         except (MemoryError, RuntimeError, ValueError) as exc:
             # draw() runs from settings slots; a failed isosurface build
             # (out of memory, PyVista/VTK error) must not propagate there.
             _LOG.exception("Could not draw NCI isosurface")
+            self._actor = None
             try:
                 plotter.remove_actor(_OVERLAY, render=False)
             except (RuntimeError, ValueError, KeyError, AttributeError):
@@ -863,14 +928,15 @@ class NciDialog(QDialog):
         if not ok or self.grid is not grid or self.wfn is not wfn:
             return
         if "sign_lambda2_rho" in choice:
-            field, rho_cutoff = "sign_lambda2_rho", None
+            name = field = "sign_lambda2_rho"
+            rho_cutoff = None
         elif "unmasked" in choice or "rdg_raw" in choice:
-            field, rho_cutoff = "rdg", None
+            name, field, rho_cutoff = "rdg_raw", "rdg", None
         else:
-            field, rho_cutoff = "rdg", self.settings["rho_cutoff"]
+            name, field, rho_cutoff = "rdg", "rdg", self.settings["rho_cutoff"]
         stem = os.path.splitext(os.path.basename(self.path))[0] if self.path else "nci"
         default_dir = os.path.dirname(self.path) if self.path else ""
-        default_path = os.path.join(default_dir, f"{stem}_{field}.cube")
+        default_path = os.path.join(default_dir, f"{stem}_{name}.cube")
         path, _ = QFileDialog.getSaveFileName(
             self,
             "Export Gaussian Cube",
@@ -886,34 +952,29 @@ class NciDialog(QDialog):
                 self, "NCI Analyzer", f"Could not export cube file:\n{exc}"
             )
             return
-        self.status.setText(f"Exported {field} cube to {os.path.basename(path)}.")
+        self.status.setText(f"Exported {name} cube to {os.path.basename(path)}.")
 
     def close_scatter(self):
         if self._scatter is not None:
             try:
                 self._scatter.grid = None
+                self._scatter.figure.clear()
                 self._scatter.close()
             except RuntimeError:
                 self._scatter = None
 
     def state_for_project(self):
-        if not self.isVisible() or not self.path or not self.is_shown():
+        if not self.isVisible() or not self.path or self._other or not self.is_shown():
             return {}
+        boxes = {
+            "grid_spacing": self.spacing_spin.value(),
+            "grid_margin": self.margin_spin.value(),
+        }
         return {
             "wfn": self.path,
             "options": {
-                k: self.settings[k]
-                for k in (
-                    "grid_spacing",
-                    "grid_margin",
-                    "isovalue",
-                    "rho_cutoff",
-                    "color_min",
-                    "color_max",
-                    "colormap",
-                    "opacity",
-                    "smooth",
-                )
+                **{key: self.settings[key] for key in settings.PROJECT_KEYS},
+                **boxes,
             },
         }
 
@@ -974,6 +1035,9 @@ class NciDialog(QDialog):
             self.close_scatter()
             self.timer.stop()
             self.clear_overlay()
+            # A closed window is not used again: free its memory.
+            self.wfn = self.grid = self._molecule = None
+            self.path = ""
             super().closeEvent(event)
         finally:
             self._closing = False

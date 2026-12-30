@@ -27,8 +27,30 @@ from matplotlib.backends.backend_qtagg import (
     NavigationToolbar2QT as NavigationToolbar,
 )
 from matplotlib.figure import Figure
+from matplotlib.font_manager import fontManager
 
 from . import PLUGIN_VERSION, nci
+
+#: Fonts of the three systems with Japanese, Chinese or Korean signs.
+_CJK_FONTS = (
+    "Yu Gothic",
+    "Meiryo",
+    "MS Gothic",
+    "Hiragino Sans",
+    "Noto Sans CJK JP",
+    "IPAexGothic",
+    "Microsoft YaHei",
+    "Malgun Gothic",
+    "PingFang SC",
+)
+
+
+def title_fonts(text):
+    """Font families for *text*: only names beyond Latin need more than the default."""
+    if all(ord(sign) < 0x2E80 for sign in text):
+        return ["sans-serif"]
+    known = {font.name for font in fontManager.ttflist}
+    return ["sans-serif", *(name for name in _CJK_FONTS if name in known)]
 
 
 class ScatterWindow(QDialog):
@@ -89,6 +111,8 @@ class ScatterWindow(QDialog):
         layout.addWidget(self.canvas, 1)
 
         for spin in (self.x_min, self.x_max, self.y_max):
+            # Take a number when it is complete, not after each typed digit.
+            spin.setKeyboardTracking(False)
             spin.valueChanged.connect(self._on_range_changed)
 
     def _on_range_changed(self):
@@ -184,7 +208,7 @@ class ScatterWindow(QDialog):
         title = "NCI Scatter Plot"
         if self.source_name:
             title += f" — {os.path.basename(self.source_name)}"
-        ax.set_title(title)
+        ax.set_title(title, fontfamily=title_fonts(title), parse_math=False)
         ax.legend(loc="upper right", frameon=True, fontsize=8)
         self.figure.colorbar(sc, ax=ax, label=r"$\mathrm{sign}(\lambda_2)\rho$ (a.u.)")
         self.figure.tight_layout()
@@ -237,6 +261,13 @@ class ScatterWindow(QDialog):
                 handle.write(f"# NCI Analyzer v{PLUGIN_VERSION}\n")
                 if self.source_name:
                     handle.write(f"# Source: {os.path.basename(self.source_name)}\n")
+                handle.write(
+                    f"# Limits: sign(lambda2)rho {self.options['scatter_x_min']:g} to "
+                    f"{self.options['scatter_x_max']:g}, RDG up to "
+                    f"{self.options['scatter_y_max']:g}, rho up to "
+                    f"{self.options['rho_cutoff']:g} a.u.\n"
+                    f"# Points: {len(x)} of {grid.n_points} of the grid\n"
+                )
                 writer = csv.writer(handle, lineterminator="\n")
                 writer.writerow(["sign_lambda2_rho", "rdg"])
                 for xv, yv in zip(x, y):

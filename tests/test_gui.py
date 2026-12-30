@@ -110,6 +110,16 @@ def _isolate_settings(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "SETTINGS_FILE", str(tmp_path / "settings.json"))
 
 
+@pytest.fixture(autouse=True)
+def _no_dialog_waits(monkeypatch):
+    """An unexpected error box must fail the test, not wait for a click."""
+
+    def unexpected(*args, **_kwargs):
+        raise AssertionError(f"unexpected dialog: {args[1:]}")
+
+    monkeypatch.setattr(QtWidgets.QMessageBox, "critical", unexpected)
+
+
 @pytest.fixture
 def context(qapp):
     ctx = FakeContext()
@@ -117,6 +127,27 @@ def context(qapp):
     yield ctx
     for reset in ctx.resets:
         reset()
+
+
+WATER = os.path.join(FOLDER, "h2o_631gd.wfn")
+MENU = "Analysis/Wavefunction/NCI Analyzer..."
+
+
+def _window_with_grid(context, qapp, path):
+    """Open *path* in the window and calculate a coarse grid with a visible surface."""
+    context.menus[MENU]()
+    window = context.windows[plugin.WINDOW_ID]
+    if window.path != str(path):
+        assert window.load_file(str(path))
+    window.iso_spin.setValue(0.9)
+    window.cutoff_spin.setValue(0.4)
+    window.spacing_spin.setValue(0.3)
+    window.margin_spin.setValue(1.5)
+    window.start_calculation()
+    assert window._worker.wait(30000)
+    qapp.processEvents()
+    assert "nci_surface" in context.plotter.actors
+    return window
 
 
 def test_open_calculate_scatter_and_project_roundtrip(context, qapp, tmp_path):
@@ -134,7 +165,7 @@ def test_open_calculate_scatter_and_project_roundtrip(context, qapp, tmp_path):
 
     assert window.grid is not None
     assert "nci_surface" in context.plotter.actors
-    assert context.modified == 1
+    assert context.modified == 3  # spacing, margin, result
 
     # Toggling show_surface hides and restores the 3D isosurface
     window.show_check.setChecked(False)
@@ -200,17 +231,46 @@ def test_color_and_scatter_range_invariants(context, qapp, tmp_path):
     window.close()
 
 
-def test_scalar_bar_actor_does_not_trigger_redraw_loop(context, qapp, tmp_path):
-    context.menus["Analysis/Wavefunction/NCI Analyzer..."]()
-    window = context.windows[plugin.WINDOW_ID]
-    assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
+def _counted_draws(window):
+    """Count the calls of window.draw() from now on."""
+    calls, draw = [], window.draw
 
-    # Simulate PyVista adding a scalar bar actor to plotter.actors & plotter.scalar_bars
-    bar_actor = object()
-    context.plotter.scalar_bars = {"sign_lambda2_rho": bar_actor}
-    context.plotter.actors["vtkScalarBarActor(Addr=1234)"] = bar_actor
+    def counting():
+        calls.append(1)
+        draw()
 
-    assert not window.host_has_redrawn()
+    window.draw = counting
+    return calls
+
+
+def test_only_the_own_surface_causes_a_redraw(context, qapp):
+    """Two analyzers in one view must not take each other's actors for a redraw."""
+    window = _window_with_grid(context, qapp, WATER)
+    actors = context.plotter.actors
+    draws = _counted_draws(window)
+
+    # A colour bar, and an analyzer that draws its surface again and again
+    context.plotter.scalar_bars = {"sign_lambda2_rho": object()}
+    actors["vtkScalarBarActor(Addr=1234)"] = object()
+    for _ in range(3):
+        actors["fukui_surface"] = object()
+        window.follow_host()
+    assert not draws
+
+    context.draw_molecule_3d(context.current_molecule)  # the host clears the view
+    window.follow_host()
+    assert len(draws) == 1 and "nci_surface" in actors
+
+    actors["nci_surface"] = object()  # replaced
+    window.follow_host()
+    assert len(draws) == 2
+
+    # An empty surface is not drawn again either.
+    window.iso_spin.setValue(0.05)
+    assert "nci_surface" not in actors
+    del draws[:]
+    window.follow_host()
+    assert not draws
     window.close()
 
 
@@ -429,6 +489,7 @@ def test_build_molecule_maps_deuterium_and_tritium_to_hydrogen():
     )
     mol = gui_module.build_molecule(wfn)
     assert [a.GetAtomicNum() for a in mol.GetAtoms()] == [1, 1, 8]
+    assert [a.GetIsotope() for a in mol.GetAtoms()] == [2, 3, 0]
 
 
 def test_file_label_shows_edf_electrons_and_missing_core_warning(context, qapp):
@@ -887,3 +948,298 @@ def test_reload_of_rewritten_file_keeps_document_with_same_geometry(
     clear_all.assert_called_once()
     assert context.current_molecule.GetNumAtoms() == 6
     window.close()
+
+
+def test_menu_loads_another_file_of_the_host_with_the_same_nuclei(
+    context, qapp, tmp_path
+):
+    import shutil
+
+    neutral, anion = tmp_path / "neutral.wfn", tmp_path / "anion.wfn"
+    shutil.copy(WATER, neutral)
+    shutil.copy(WATER, anion)
+    window = _window_with_grid(context, qapp, neutral)
+
+    # Saving as a project does not change the wavefunction: the surface stays.
+    context.project = str(tmp_path / "water.pmeprj")
+    window.follow_host()
+    assert "nci_surface" in context.plotter.actors
+    assert context.save()["wfn"] == str(neutral)
+
+    context.project = str(anion)
+    window.follow_host()
+    assert "nci_surface" not in context.plotter.actors
+    assert "neutral.wfn" in window.status.text() and "anion.wfn" in window.status.text()
+    assert window.grid is not None
+    assert context.save() == {}
+    window.start_calculation()  # not with the old file
+    assert window._worker is None
+
+    molecule = context.current_molecule
+    context.menus[MENU]()
+    assert context.windows[plugin.WINDOW_ID] is window
+    assert window.path == str(anion) and window.grid is None
+    assert context.current_molecule is molecule  # the document stays
+    window.close()
+
+
+class FakeHost:
+    """The parts of the main window that keep the undo history."""
+
+    def __init__(self, context):
+        self.context = context
+        self.edit_actions_manager = self.state_manager = self
+        self.undo_stack, self.redo_stack = [None], []
+        self.has_unsaved_changes = False
+        self.titles = 0
+
+    def check_unsaved_changes(self):
+        return True
+
+    def clear_all(self, skip_check=False):
+        self.context.current_molecule = None
+        self.reset_history()
+        self.has_unsaved_changes = False
+
+    def reset_history(self):
+        self.undo_stack, self.redo_stack = [self.context.current_molecule], []
+        self.has_unsaved_changes = True  # as the push of the first state does
+
+    def set_has_unsaved_changes(self, value):
+        self.has_unsaved_changes = value
+
+    def update_window_title(self):
+        self.titles += 1
+
+
+def test_first_undo_state_is_the_loaded_molecule(context, qapp, monkeypatch):
+    from nci_analyzer.gui import NciDialog
+
+    host = FakeHost(context)
+    monkeypatch.setattr(context, "get_main_window", lambda: host)
+    window = NciDialog(context)
+    assert window.load_file(WATER)
+    assert host.undo_stack == [context.current_molecule] != [None]
+    assert not host.has_unsaved_changes and host.titles
+
+    # The file of the host itself: only if there are no steps to lose.
+    host.undo_stack = [None]
+    host.has_unsaved_changes = True
+    assert window.load_file(WATER, reload=True)
+    assert host.undo_stack == [context.current_molecule]
+    assert host.has_unsaved_changes
+    host.undo_stack = ["first", "second"]
+    assert window.load_file(WATER, reload=True)
+    assert host.undo_stack == ["first", "second"]
+
+    # A project brings its own history.
+    host.undo_stack = ["project"]
+    assert window.restore(WATER, {})
+    assert host.undo_stack == ["project"]
+    window.close()
+
+
+def test_calculation_does_not_need_the_file_again(context, qapp, tmp_path):
+    import shutil
+
+    path = tmp_path / "water.wfn"
+    shutil.copy(WATER, path)
+    window = _window_with_grid(context, qapp, path)
+    path.rename(tmp_path / "renamed.wfn")
+    window.spacing_spin.setValue(0.35)
+    window.start_calculation()
+    assert window._worker is not None and window._worker.wait(30000)
+    qapp.processEvents()
+    assert window.grid.spacing == pytest.approx(0.35)
+    window.close()
+
+
+def test_moved_atoms_hide_the_surface_until_undo(context, qapp):
+    window = _window_with_grid(context, qapp, WATER)
+    original, grid = context.current_molecule, window.grid
+    moved = Chem.Mol(original)
+    moved.GetConformer().SetAtomPosition(1, (5.0, 5.0, 5.0))
+    context.current_molecule = moved
+    window.follow_host()
+    assert "nci_surface" not in context.plotter.actors
+    assert window.grid is grid and "Undo" in window.status.text()
+
+    context.current_molecule = original
+    window.follow_host()
+    assert "nci_surface" in context.plotter.actors
+    assert window.status.text().startswith("Done")
+    window.close()
+
+
+def test_project_entry_survives_a_missing_file(context, qapp, tmp_path):
+    from nci_analyzer.gui import build_molecule
+    from nci_analyzer.wavefunction import read_wfn
+
+    context.current_molecule = build_molecule(read_wfn(WATER))
+    context.project = str(tmp_path / "copy.pmeprj")
+    state = {"wfn": str(tmp_path / "gone" / "water.wfn"), "options": {"isovalue": 0.7}}
+    context.load(state)
+    qapp.processEvents()
+    assert "not found" in context.messages[-1]
+    assert context.save() == state
+
+    # Another molecule does not get the entry.
+    context.current_molecule = Chem.MolFromSmiles("C")
+    assert context.save() == {}
+
+
+def test_copied_project_reads_the_file_beside_it(context, qapp, tmp_path):
+    import shutil
+
+    from nci_analyzer.gui import build_molecule
+    from nci_analyzer.wavefunction import read_wfn
+
+    old, new = tmp_path / "old", tmp_path / "new"
+    for folder in (old, new):
+        folder.mkdir()
+        shutil.copy(WATER, folder / "water.wfn")
+    context.current_molecule = build_molecule(read_wfn(WATER))
+    context.project = str(new / "copy.pmeprj")
+    context.load({"wfn": str(old / "water.wfn"), "options": {}})
+    qapp.processEvents()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.path == str(new / "water.wfn")
+    window.close()
+
+
+def test_project_options_are_no_defaults_and_changes_mark_the_project(context, qapp):
+    from nci_analyzer import settings
+    from nci_analyzer.gui import build_molecule
+    from nci_analyzer.wavefunction import read_wfn
+
+    context.current_molecule = build_molecule(read_wfn(WATER))
+    options = {
+        "grid_spacing": 0.4,
+        "grid_margin": 1.5,
+        "opacity": 0.4,
+        "color_min": 0.05,
+        "color_max": 0.09,
+        "show_surface": False,
+    }
+    context.load({"wfn": WATER, "options": options})
+    qapp.processEvents()
+    window = context.windows[plugin.WINDOW_ID]
+    assert context.modified == 0
+    assert not window.show_check.isChecked()
+
+    window.start_calculation()
+    assert window._worker.wait(30000)
+    qapp.processEvents()
+    window.iso_spin.setValue(0.7)
+    assert settings.load_settings() == {**settings.DEFAULTS, "isovalue": 0.7}
+    window.cmax_spin.setValue(0.08)  # both limits, as they are only valid together
+    stored = settings.load_settings()
+    assert (stored["color_min"], stored["color_max"]) == (0.05, 0.08)
+
+    before = context.modified
+    window.show_check.setChecked(True)
+    window.spacing_spin.setValue(0.25)  # not calculated yet
+    assert context.modified == before + 2
+    saved = context.save()["options"]
+    assert saved["show_surface"] is True
+    assert saved["grid_spacing"] == pytest.approx(0.25)
+    window.close()
+
+
+def test_typing_a_limit_does_not_move_the_other_one(context, qapp):
+    from PySide6.QtTest import QTest
+
+    window = _window_with_grid(context, qapp, WATER)
+    window.open_scatter()
+    for low, high in (
+        (window.cmin_spin, window.cmax_spin),
+        (window._scatter.x_min, window._scatter.x_max),
+    ):
+        low.setValue(0.005)
+        high.setValue(0.05)
+        high.selectAll()
+        QTest.keyClicks(high.lineEdit(), "0.02")
+        high.interpretText()
+        assert (low.value(), high.value()) == (0.005, 0.02)
+
+    # A button need not take the focus from the box.
+    window.spacing_spin.selectAll()
+    QTest.keyClicks(window.spacing_spin.lineEdit(), "0.35")
+    window.start_calculation()
+    assert window._worker.wait(30000)
+    qapp.processEvents()
+    assert window.grid.spacing == pytest.approx(0.35)
+    window.close()
+
+
+def test_masked_and_unmasked_cube_have_different_names(
+    context, qapp, tmp_path, monkeypatch
+):
+    window = _window_with_grid(context, qapp, WATER)
+    names = []
+
+    def save_name(_parent, _title, default, _filter):
+        names.append(os.path.basename(default))
+        return str(tmp_path / names[-1]), ""
+
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName", save_name)
+    for choice in ("RDG (rdg)", "RDG unmasked (rdg_raw)"):
+        monkeypatch.setattr(
+            QtWidgets.QInputDialog, "getItem", lambda *_a, _c=choice: (_c, True)
+        )
+        window.export_cube()
+    assert names == ["h2o_631gd_rdg.cube", "h2o_631gd_rdg_raw.cube"]
+    assert "Exported rdg_raw cube" in window.status.text()
+    window.close()
+
+
+def test_scatter_csv_tells_what_it_leaves_out(context, qapp, tmp_path, monkeypatch):
+    window = _window_with_grid(context, qapp, WATER)
+    window.open_scatter()
+    path = tmp_path / "scatter.csv"
+    monkeypatch.setattr(
+        QtWidgets.QFileDialog, "getSaveFileName", lambda *_a: (str(path), "")
+    )
+    window._scatter.export_csv()
+    lines = path.read_text(encoding="utf-8").splitlines()
+    head = [line for line in lines if line.startswith("#")]
+    assert "sign(lambda2)rho -0.05 to 0.05, RDG up to 2, rho up to 0.4" in head[2]
+    shown = len(lines) - len(head) - 1
+    assert head[3] == f"# Points: {shown} of {window.grid.n_points} of the grid"
+    assert 0 < shown < window.grid.n_points
+    window.close()
+
+
+def test_title_with_japanese_name_and_dollar_signs(context, qapp):
+    from nci_analyzer import scatter_window
+
+    assert scatter_window.title_fonts("water.wfn") == ["sans-serif"]
+    known = {font.name for font in scatter_window.fontManager.ttflist}
+    expected = [name for name in scatter_window._CJK_FONTS if name in known]
+    assert scatter_window.title_fonts("水.wfn") == ["sans-serif", *expected]
+
+    window = _window_with_grid(context, qapp, WATER)
+    window.open_scatter()
+    window._scatter.set_data(window.grid, window.settings, "a$_1$.wfn")
+    title = window._scatter.figure.axes[0].title
+    assert title.get_text().endswith("a$_1$.wfn") and not title.get_parse_math()
+    window.close()
+
+
+def test_status_says_when_there_is_no_surface(context, qapp):
+    window = _window_with_grid(context, qapp, WATER)
+    assert "No RDG" not in window.status.text()
+    window.iso_spin.setValue(0.05)
+    assert "No RDG = 0.05 surface where ρ is up to 0.4 a.u." in window.status.text()
+    window.iso_spin.setValue(0.9)
+    assert "No RDG" not in window.status.text()
+    window.close()
+
+
+def test_closed_window_frees_its_memory(context, qapp):
+    window = _window_with_grid(context, qapp, WATER)
+    window.open_scatter()
+    scatter = window._scatter
+    window.close()
+    assert window.grid is None and window.wfn is None
+    assert scatter.grid is None and not scatter.figure.axes

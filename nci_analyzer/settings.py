@@ -52,6 +52,12 @@ _BOUNDS = {
     "scatter_dpi": (72, 600),
 }
 
+#: Stored in a project: everything that changes what is shown.
+PROJECT_KEYS = tuple(key for key in DEFAULTS if key != "scatter_dpi")
+
+#: Limits that are only valid together.
+_PAIRS = (("color_min", "color_max"), ("scatter_x_min", "scatter_x_max"))
+
 _CHOICES = {
     "colormap": COLORMAPS,
 }
@@ -99,6 +105,16 @@ def load_settings(path=None):
             return sanitize(json.load(handle))
     except (OSError, ValueError):
         return dict(DEFAULTS)
+
+
+def save_changes(values, changed, path=None):
+    """Store only the keys *changed*: the rest may come from a project, not the user."""
+    keys = set(changed)
+    for pair in _PAIRS:
+        if keys.intersection(pair):
+            keys.update(pair)
+    if keys:
+        save_settings({**load_settings(path), **{k: values[k] for k in keys}}, path)
 
 
 def save_settings(values, path=None):
