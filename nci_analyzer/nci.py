@@ -15,6 +15,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from . import PLUGIN_VERSION
+from .results import Results
 from .wavefunction import _ELEMENTS, BOHR_TO_ANGSTROM, WfnError, evaluate_blocks
 
 _SYMBOL_TO_Z = {sym: z for z, sym in enumerate(_ELEMENTS) if sym}
@@ -127,7 +128,7 @@ class NciGrid:
     """Reduced density gradient and sign(lambda2)*rho on a 3D Cartesian grid."""
 
     origin: np.ndarray  # bohr, shape (3,)
-    spacing: float  # bohr
+    spacing: float | np.ndarray  # bohr; an array if a cube file has three
     rho: np.ndarray  # shape (nx, ny, nz)
     rdg: np.ndarray  # shape (nx, ny, nz)
     sign_lambda2_rho: np.ndarray  # shape (nx, ny, nz)
@@ -346,7 +347,7 @@ def isosurface_mesh(grid, isovalue=0.5, rho_cutoff=0.05, smooth=True):
 
     vol = pv.ImageData(
         dimensions=grid.shape,
-        spacing=(grid.spacing * BOHR_TO_ANGSTROM,) * 3,
+        spacing=tuple(np.broadcast_to(grid.spacing, 3) * BOHR_TO_ANGSTROM),
         origin=tuple(grid.origin * BOHR_TO_ANGSTROM),
     )
     vol.point_data["rdg"] = masked_rdg(grid, rho_cutoff).ravel(order="F")
@@ -384,19 +385,19 @@ def write_cube(path, wfn, grid, field="rdg", rho_cutoff=None):
         values = masked_rdg(grid, cutoff)
     nx, ny, nz = grid.shape
     ox, oy, oz = (float(v) for v in grid.origin)
-    step = float(grid.spacing)
+    dx, dy, dz = (float(v) for v in np.broadcast_to(grid.spacing, 3))
     n_atoms = len(wfn.symbols)
 
     with open(path, "w", encoding="utf-8", newline="\n") as handle:
         handle.write(f"NCI Analyzer v{PLUGIN_VERSION} - {field}\n")
-        grid_comment = f"Grid: {nx} x {ny} x {nz}, spacing {step:.6f} bohr"
+        grid_comment = f"Grid: {nx} x {ny} x {nz}, spacing {dx:.6f} bohr"
         if cutoff is not None:
             grid_comment += f", rho_cutoff {cutoff:.6f}"
         handle.write(grid_comment + "\n")
         handle.write(f"{n_atoms:5d}{ox:12.6f}{oy:12.6f}{oz:12.6f}\n")
-        handle.write(f"{nx:5d}{step:12.6f}{0.0:12.6f}{0.0:12.6f}\n")
-        handle.write(f"{ny:5d}{0.0:12.6f}{step:12.6f}{0.0:12.6f}\n")
-        handle.write(f"{nz:5d}{0.0:12.6f}{0.0:12.6f}{step:12.6f}\n")
+        handle.write(f"{nx:5d}{dx:12.6f}{0.0:12.6f}{0.0:12.6f}\n")
+        handle.write(f"{ny:5d}{0.0:12.6f}{dy:12.6f}{0.0:12.6f}\n")
+        handle.write(f"{nz:5d}{0.0:12.6f}{0.0:12.6f}{dz:12.6f}\n")
         for symbol, charge, coord in zip(wfn.symbols, wfn.charges, wfn.coords):
             q = float(charge)
             if q <= 0.0:
@@ -411,3 +412,47 @@ def write_cube(path, wfn, grid, field="rdg", rho_cutoff=None):
                 for iz in range(0, nz, 6):
                     chunk = row[iz : iz + 6]
                     handle.write("".join(f"{float(v):14.5E}" for v in chunk) + "\n")
+
+
+def to_results(wfn, grid, data):
+    """The Results that hold *grid* and what JSON knows of the window, *data*."""
+    results = Results({"wfn": wfn}, data=data, version=grid.version)
+    results.set_box(grid.origin, grid.spacing)
+    for name in ("rho", "rdg", "sign_lambda2_rho"):
+        results.arrays[name] = getattr(grid, name)
+    for name, which in (("core_center", 0), ("core_limits", 1)):
+        results.arrays[name] = np.array([r[which] for r in grid.core_regions])
+    return results
+
+
+def from_results(results):
+    """The NciGrid of a result file; WfnError if it is damaged."""
+    origin, spacing = results.box()
+    rho = results.array("rho", None, None, None)
+    regions = ()
+    if len(results.arrays.get("core_center", ())):
+        centers = results.array("core_center", None, 3)
+        limits = results.array("core_limits", len(centers), _CORE_DIRECTIONS)
+        regions = tuple(zip(centers, limits))
+    return NciGrid(
+        origin,
+        spacing,
+        rho,
+        results.array("rdg", *rho.shape),
+        results.array("sign_lambda2_rho", *rho.shape),
+        regions,
+        results.version,
+    )
+
+
+def cube_results(rdg, sign_lambda2_rho):
+    """Results from the cubes of the RDG and of sign(lambda2)*rho."""
+    grid = NciGrid(
+        rdg.origin,
+        rdg.spacing,
+        np.abs(sign_lambda2_rho.values),
+        rdg.values,
+        sign_lambda2_rho.values,
+        version=f"{PLUGIN_VERSION}, from cube files",
+    )
+    return to_results(rdg.atoms, grid, {})
