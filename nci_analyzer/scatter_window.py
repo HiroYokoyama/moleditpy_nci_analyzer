@@ -29,7 +29,7 @@ from matplotlib.backends.backend_qtagg import (
 from matplotlib.figure import Figure
 from matplotlib.font_manager import fontManager
 
-from . import PLUGIN_VERSION, nci
+from . import PLUGIN_VERSION, nci, settings
 
 #: Fonts of the three systems with Japanese, Chinese or Korean signs.
 _CJK_FONTS = (
@@ -186,7 +186,7 @@ class ScatterWindow(QDialog):
             x,
             y,
             c=x,
-            cmap=self.options["colormap"],
+            cmap=settings.colormap(self.options["colormap"]),
             vmin=self.options["color_min"],
             vmax=self.options["color_max"],
             s=3,

@@ -890,7 +890,7 @@ class NciDialog(QDialog):
                     mesh,
                     name=_OVERLAY,
                     scalars="sign_lambda2_rho",
-                    cmap=self.settings["colormap"],
+                    cmap=settings.colormap(self.settings["colormap"]),
                     clim=[self.settings["color_min"], self.settings["color_max"]],
                     opacity=self.settings["opacity"],
                     show_scalar_bar=True,

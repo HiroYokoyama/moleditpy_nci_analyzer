@@ -13,8 +13,9 @@ SETTINGS_FILE = os.path.join(
 )
 
 COLORMAPS = {
-    "jet": "Blue-Green-Red (jet)",
-    "turbo": "Blue-Green-Red (turbo)",
+    "bgr": "Blue-Green-Red",
+    "jet": "Rainbow (jet)",
+    "turbo": "Rainbow (turbo)",
     "bwr": "Blue-White-Red (bwr)",
     "coolwarm": "Cool-Warm",
     "seismic": "Seismic",
@@ -29,7 +30,7 @@ DEFAULTS = {
     "rho_cutoff": 0.05,
     "color_min": -0.035,
     "color_max": 0.020,
-    "colormap": "jet",
+    "colormap": "bgr",
     "opacity": 0.85,
     "smooth": True,
     "scatter_x_min": -0.05,
@@ -61,6 +62,21 @@ _PAIRS = (("color_min", "color_max"), ("scatter_x_min", "scatter_x_max"))
 _CHOICES = {
     "colormap": COLORMAPS,
 }
+
+
+def colormap(name):
+    """Return what matplotlib and PyVista take as cmap for a COLORMAPS key.
+
+    "bgr" is the plain blue-green-red scale of the NCI literature, which
+    matplotlib does not have: weak interactions near zero stay green.
+    """
+    if name != "bgr":
+        return name
+    from matplotlib.colors import LinearSegmentedColormap
+
+    return LinearSegmentedColormap.from_list(
+        "blue_green_red", ["#0000ff", "#00ff00", "#ff0000"]
+    )
 
 
 def sanitize(raw):
