@@ -714,3 +714,30 @@ def test_missing_orbitals_are_noticed():
     wfn.occupations[-1] = 0.0
     assert "8.00 electrons, but the file states 10" in nci.missing_electrons_note(wfn)
     assert nci.validate_wavefunction(wfn) is wfn
+
+
+def test_default_colormap_keeps_weak_interactions_green():
+    """The default is the blue-green-red scale of the literature, not a rainbow."""
+    pytest.importorskip("matplotlib")
+    assert settings.DEFAULTS["colormap"] == "bgr"
+    cmap = settings.colormap("bgr")
+    assert cmap(0.0)[:3] == (0.0, 0.0, 1.0)
+    assert cmap(1.0)[:3] == (1.0, 0.0, 0.0)
+    lo, hi = settings.DEFAULTS["color_min"], settings.DEFAULTS["color_max"]
+    assert (lo, hi) == (-0.035, 0.020)
+    for value in (-0.005, 0.0, 0.005):
+        red, green, blue = cmap((value - lo) / (hi - lo))[:3]
+        assert green > red and green > blue
+
+
+def test_every_colormap_choice_is_usable():
+    matplotlib = pytest.importorskip("matplotlib")
+    for name in settings.COLORMAPS:
+        cmap = settings.colormap(name)
+        if isinstance(cmap, str):
+            cmap = matplotlib.colormaps[cmap]
+        assert len(cmap(0.5)) == 4
+
+
+def test_saved_jet_setting_is_kept():
+    assert settings.sanitize({"colormap": "jet"})["colormap"] == "jet"
