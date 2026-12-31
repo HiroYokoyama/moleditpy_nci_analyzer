@@ -10,14 +10,13 @@ Reference:
 from __future__ import annotations
 
 import math
-import os
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 
 import numpy as np
 
 from . import PLUGIN_VERSION
-from .wavefunction import _ELEMENTS, BOHR_TO_ANGSTROM, WfnError
+from .results import Results
+from .wavefunction import _ELEMENTS, BOHR_TO_ANGSTROM, WfnError, evaluate_blocks
 
 _SYMBOL_TO_Z = {sym: z for z, sym in enumerate(_ELEMENTS) if sym}
 _SYMBOL_TO_Z.update({"D": 1, "T": 1})
@@ -34,7 +33,6 @@ _MIN_OCCUPATION = -0.5
 #: A lower occupation than this one gets a note; it is still used unchanged.
 _UNUSUAL_OCCUPATION = -0.1
 _CHUNK = 4096
-_THREADS = min(4, max(1, os.cpu_count() or 1))
 #: Upper bound on grid points. The grid retains three float64 arrays
 #: (rho, rdg, sign_lambda2_rho) = 24 bytes/point, so 32M points retain
 #: ~768 MB. Drawing adds a masked copy (8 bytes/point) and PyVista
@@ -130,7 +128,7 @@ class NciGrid:
     """Reduced density gradient and sign(lambda2)*rho on a 3D Cartesian grid."""
 
     origin: np.ndarray  # bohr, shape (3,)
-    spacing: float  # bohr
+    spacing: float | np.ndarray  # bohr; an array if a cube file has three
     rho: np.ndarray  # shape (nx, ny, nz)
     rdg: np.ndarray  # shape (nx, ny, nz)
     sign_lambda2_rho: np.ndarray  # shape (nx, ny, nz)
@@ -146,6 +144,25 @@ class NciGrid:
     @property
     def n_points(self):
         return int(self.rho.size)
+
+
+def _fields(rho, grad, hessian):
+    """(rho, rdg, sign_lambda2_rho) from the derivatives of the density."""
+    grad_norm = np.linalg.norm(grad, axis=1)
+    valid = rho > _MIN_RHO
+    rdg = np.full(len(rho), RDG_MASK_VALUE, dtype=float)
+    sl2 = np.zeros(len(rho), dtype=float)
+    if valid.any():
+        r_val = rho[valid]
+        rdg[valid] = np.minimum(
+            RDG_FACTOR * grad_norm[valid] / (r_val ** (4.0 / 3.0)),
+            RDG_MASK_VALUE,
+        )
+        eigvals = np.linalg.eigvalsh(hessian[valid])
+        lam2 = eigvals[:, 1]
+        sign = np.where(lam2 < 0.0, -1.0, np.where(lam2 > 0.0, 1.0, 0.0))
+        sl2[valid] = sign * r_val
+    return rho, rdg, sl2
 
 
 def evaluate_points(wfn, points, chunk=_CHUNK, cancelled=None):
@@ -166,24 +183,9 @@ def evaluate_points(wfn, points, chunk=_CHUNK, cancelled=None):
         if cancelled is not None and cancelled():
             return None
         end = min(start + chunk, n)
-        rho, grad, hessian, _ = wfn.derivatives(pts[start:end])
-        grad_norm = np.linalg.norm(grad, axis=1)
-        valid = rho > _MIN_RHO
-        rdg = np.full(len(rho), RDG_MASK_VALUE, dtype=float)
-        sl2 = np.zeros(len(rho), dtype=float)
-        if valid.any():
-            r_val = rho[valid]
-            rdg[valid] = np.minimum(
-                RDG_FACTOR * grad_norm[valid] / (r_val ** (4.0 / 3.0)),
-                RDG_MASK_VALUE,
-            )
-            eigvals = np.linalg.eigvalsh(hessian[valid])
-            lam2 = eigvals[:, 1]
-            sign = np.where(lam2 < 0.0, -1.0, np.where(lam2 > 0.0, 1.0, 0.0))
-            sl2[valid] = sign * r_val
-        rho_out[start:end] = rho
-        rdg_out[start:end] = rdg
-        sl2_out[start:end] = sl2
+        rho_out[start:end], rdg_out[start:end], sl2_out[start:end] = _fields(
+            *wfn.derivatives(pts[start:end])[:3]
+        )
     return rho_out, rdg_out, sl2_out
 
 
@@ -216,68 +218,23 @@ def compute_grid(wfn, spacing=0.20, margin=3.0, progress=None, cancelled=None):
             f"Grid would hold {nx * ny * nz:,} points; increase the spacing "
             f"or reduce the margin (limit {MAX_GRID_POINTS:,})."
         )
-    yy, zz = np.meshgrid(ys, zs, indexing="ij")
-    yz = np.column_stack([yy.ravel(), zz.ravel()])
-    del yy, zz
-    plane_n = len(yz)
+    shape = (nx, ny, nz)
+    rho_grid, rdg_grid, sl2_grid = (np.empty(shape, dtype=float) for _ in range(3))
 
-    def eval_slab(ix):
-        if cancelled is not None and cancelled():
-            return None
-        rho = np.empty(plane_n, dtype=float)
-        rdg = np.empty(plane_n, dtype=float)
-        sl2 = np.empty(plane_n, dtype=float)
-        for start in range(0, plane_n, _CHUNK):
-            end = min(start + _CHUNK, plane_n)
-            pts = np.empty((end - start, 3), dtype=float)
-            pts[:, 0] = xs[ix]
-            pts[:, 1:] = yz[start:end]
-            evaluated = evaluate_points(wfn, pts, cancelled=cancelled)
-            if evaluated is None:
-                return None
-            rho[start:end], rdg[start:end], sl2[start:end] = evaluated
-        return (
-            ix,
-            rho.reshape(ny, nz),
-            rdg.reshape(ny, nz),
-            sl2.reshape(ny, nz),
-        )
+    def eval_block(block):
+        axes = [axis[part] for axis, part in zip((xs, ys, zs), block)]
+        size = [len(axis) for axis in axes]
+        fields = _fields(*wfn.block_derivatives(*axes)[:3])
+        for grid, field in zip((rho_grid, rdg_grid, sl2_grid), fields):
+            grid[block] = field.reshape(size)
 
-    rho_grid = np.empty((nx, ny, nz), dtype=float)
-    rdg_grid = np.empty((nx, ny, nz), dtype=float)
-    sl2_grid = np.empty((nx, ny, nz), dtype=float)
-    if progress is not None:
-        progress("Evaluating NCI grid...", 0.0)
+    def report(fraction):
+        if progress is not None:
+            progress("Evaluating NCI grid...", fraction)
 
-    # Keep only a bounded number of slabs in flight so completed slab
-    # buffers cannot accumulate to a second copy of the whole grid.
-    done = 0
-    next_ix = 0
-    with ThreadPoolExecutor(max_workers=_THREADS) as pool:
-        pending = set()
-        while next_ix < nx or pending:
-            while next_ix < nx and len(pending) < _THREADS:
-                pending.add(pool.submit(eval_slab, next_ix))
-                next_ix += 1
-            if cancelled is not None and cancelled():
-                for fut in pending:
-                    fut.cancel()
-                return None
-            finished, pending = wait(pending, return_when=FIRST_COMPLETED)
-            for fut in finished:
-                res = fut.result()
-                if res is None:
-                    for other in pending:
-                        other.cancel()
-                    return None
-                ix, r_s, g_s, s_s = res
-                rho_grid[ix] = r_s
-                rdg_grid[ix] = g_s
-                sl2_grid[ix] = s_s
-                done += 1
-                if progress is not None:
-                    progress("Evaluating NCI grid...", done / nx)
-
+    report(0.0)
+    if not evaluate_blocks(shape, eval_block, report, cancelled):
+        return None
     origin = np.array([xs[0], ys[0], zs[0]], dtype=float)
     return NciGrid(
         origin=origin,
@@ -390,7 +347,7 @@ def isosurface_mesh(grid, isovalue=0.5, rho_cutoff=0.05, smooth=True):
 
     vol = pv.ImageData(
         dimensions=grid.shape,
-        spacing=(grid.spacing * BOHR_TO_ANGSTROM,) * 3,
+        spacing=tuple(np.broadcast_to(grid.spacing, 3) * BOHR_TO_ANGSTROM),
         origin=tuple(grid.origin * BOHR_TO_ANGSTROM),
     )
     vol.point_data["rdg"] = masked_rdg(grid, rho_cutoff).ravel(order="F")
@@ -428,19 +385,19 @@ def write_cube(path, wfn, grid, field="rdg", rho_cutoff=None):
         values = masked_rdg(grid, cutoff)
     nx, ny, nz = grid.shape
     ox, oy, oz = (float(v) for v in grid.origin)
-    step = float(grid.spacing)
+    dx, dy, dz = (float(v) for v in np.broadcast_to(grid.spacing, 3))
     n_atoms = len(wfn.symbols)
 
     with open(path, "w", encoding="utf-8", newline="\n") as handle:
         handle.write(f"NCI Analyzer v{PLUGIN_VERSION} - {field}\n")
-        grid_comment = f"Grid: {nx} x {ny} x {nz}, spacing {step:.6f} bohr"
+        grid_comment = f"Grid: {nx} x {ny} x {nz}, spacing {dx:.6f} bohr"
         if cutoff is not None:
             grid_comment += f", rho_cutoff {cutoff:.6f}"
         handle.write(grid_comment + "\n")
         handle.write(f"{n_atoms:5d}{ox:12.6f}{oy:12.6f}{oz:12.6f}\n")
-        handle.write(f"{nx:5d}{step:12.6f}{0.0:12.6f}{0.0:12.6f}\n")
-        handle.write(f"{ny:5d}{0.0:12.6f}{step:12.6f}{0.0:12.6f}\n")
-        handle.write(f"{nz:5d}{0.0:12.6f}{0.0:12.6f}{step:12.6f}\n")
+        handle.write(f"{nx:5d}{dx:12.6f}{0.0:12.6f}{0.0:12.6f}\n")
+        handle.write(f"{ny:5d}{0.0:12.6f}{dy:12.6f}{0.0:12.6f}\n")
+        handle.write(f"{nz:5d}{0.0:12.6f}{0.0:12.6f}{dz:12.6f}\n")
         for symbol, charge, coord in zip(wfn.symbols, wfn.charges, wfn.coords):
             q = float(charge)
             if q <= 0.0:
@@ -455,3 +412,47 @@ def write_cube(path, wfn, grid, field="rdg", rho_cutoff=None):
                 for iz in range(0, nz, 6):
                     chunk = row[iz : iz + 6]
                     handle.write("".join(f"{float(v):14.5E}" for v in chunk) + "\n")
+
+
+def to_results(wfn, grid, data):
+    """The Results that hold *grid* and what JSON knows of the window, *data*."""
+    results = Results({"wfn": wfn}, data=data, version=grid.version)
+    results.set_box(grid.origin, grid.spacing)
+    for name in ("rho", "rdg", "sign_lambda2_rho"):
+        results.arrays[name] = getattr(grid, name)
+    for name, which in (("core_center", 0), ("core_limits", 1)):
+        results.arrays[name] = np.array([r[which] for r in grid.core_regions])
+    return results
+
+
+def from_results(results):
+    """The NciGrid of a result file; WfnError if it is damaged."""
+    origin, spacing = results.box()
+    rho = results.array("rho", None, None, None)
+    regions = ()
+    if len(results.arrays.get("core_center", ())):
+        centers = results.array("core_center", None, 3)
+        limits = results.array("core_limits", len(centers), _CORE_DIRECTIONS)
+        regions = tuple(zip(centers, limits))
+    return NciGrid(
+        origin,
+        spacing,
+        rho,
+        results.array("rdg", *rho.shape),
+        results.array("sign_lambda2_rho", *rho.shape),
+        regions,
+        results.version,
+    )
+
+
+def cube_results(rdg, sign_lambda2_rho):
+    """Results from the cubes of the RDG and of sign(lambda2)*rho."""
+    grid = NciGrid(
+        rdg.origin,
+        rdg.spacing,
+        np.abs(sign_lambda2_rho.values),
+        rdg.values,
+        sign_lambda2_rho.values,
+        version=f"{PLUGIN_VERSION}, from cube files",
+    )
+    return to_results(rdg.atoms, grid, {})

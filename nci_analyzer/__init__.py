@@ -5,7 +5,7 @@ import ntpath
 import os
 
 PLUGIN_NAME = "NCI Analyzer"
-PLUGIN_VERSION = "0.1.10"
+PLUGIN_VERSION = "0.2.0"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Non-covalent interaction (NCI / RDG) analysis of wavefunction files (.wfn, .wfx): "
@@ -65,7 +65,11 @@ def _open_window(context, auto_load=False):
     window.activateWindow()
     if auto_load:
         current = _current_wfn_file(context)
-        if current and not _same_file(current, window.path):
+        if (
+            current
+            and not _same_file(current, window.path)
+            and not _same_file(current, window.results_for)
+        ):
             window.load_file(current, reload=True)
             if window.path == current and hasattr(context, "set_current_file"):
                 context.set_current_file(current)

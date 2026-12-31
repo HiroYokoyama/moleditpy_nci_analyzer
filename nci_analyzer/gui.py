@@ -27,10 +27,21 @@ from PySide6.QtWidgets import (
 )
 
 from . import _same_file, nci, settings
+from .results import (
+    CUBE_NOTE,
+    has_orbitals,
+    is_result_file,
+    load_results,
+    read_cube_pair,
+    save_results,
+    spacing_text,
+)
+from .results_button import ResultsButton
 from .scatter_window import ScatterWindow
 from .wavefunction import BOHR_TO_ANGSTROM, WfnError, read_wfn
 
 _LOG = logging.getLogger(__name__)
+_RESULTS = "NCI Analyzer"
 _OVERLAY = "nci_surface"
 _SAME_ATOM = 0.01  # Angstrom
 _SURFACE_KEYS = frozenset(
@@ -246,6 +257,7 @@ class NciDialog(QDialog):
         self.settings = settings.load_settings()
         self.wfn = None
         self.path = ""
+        self.results_for = None  # the file that the host had open with these results
         self.grid = None
         self._molecule = None
         self._actor = None  # the surface as drawn last; None if there is none
@@ -407,6 +419,10 @@ class NciDialog(QDialog):
         self.cube_button.setEnabled(False)
         self.cube_button.clicked.connect(self.export_cube)
         bottom.addWidget(self.cube_button)
+        self.results_button = ResultsButton(
+            self, "NCI Analyzer", "nci", self.load_file, self._say, ("RDG", "sign(λ₂)ρ")
+        )
+        bottom.addWidget(self.results_button)
         bottom.addStretch(1)
         layout.addLayout(bottom)
 
@@ -502,18 +518,64 @@ class NciDialog(QDialog):
             self.opening = False
         return True
 
-    def load_file(self, path, expected=None, reload=False):
+    def _say(self, text):
+        self.status.setText(text)
+
+    def is_busy(self):
+        return self._worker is not None
+
+    def results_writer(self):
+        """A function that saves the present result to a path, or None."""
+        wfn, grid = self.wfn, self.grid
+        if wfn is None or grid is None:
+            return None
+        options = {key: self.settings[key] for key in settings.PROJECT_KEYS}
+        if has_orbitals(wfn):
+            options["grid_spacing"] = grid.spacing
+            options["grid_margin"] = self._grid_margin
+        data = {"settings": options, "margin": self._grid_margin}
+
+        def write(path):
+            save_results(path, _RESULTS, nci.to_results(wfn, grid, data))
+            if self.wfn is wfn and _same_file(path, self.path):
+                current = self._grid_file_stamp == self._file_stamp
+                self._file_stamp = _file_stamp(path)
+                if current:
+                    self._grid_file_stamp = self._file_stamp
+
+        return write
+
+    def load_cubes(self, paths):
+        """Show the RDG and sign(λ₂)ρ cubes *paths*; WfnError if they do not fit."""
+        rdg, sign = read_cube_pair(paths, "RDG")
+        self.load_file(paths[0], saved=nci.cube_results(rdg, sign))
+
+    def load_file(self, path, expected=None, reload=False, saved=None):
+        """Read *path*, a wavefunction or a result file, unless *saved* has its content.
+
+        The document stays if *expected*, its molecule, is given, or if *reload*
+        and the file still holds the molecule that is shown.
+        """
         self._stop_worker()
         # Stamp before reading: if the file changes while it is being read,
         # the next Calculate sees a mismatch and reloads instead of reusing.
         stamp = _file_stamp(path)
+        kind = "results" if is_result_file(path) else "wavefunction"
         try:
-            wfn = nci.validate_wavefunction(read_wfn(path))
-        except (OSError, WfnError) as exc:
+            if saved is None and is_result_file(path):
+                saved = load_results(path, _RESULTS)
+            wfn = read_wfn(path) if saved is None else saved.wfn
+            if saved is None or has_orbitals(wfn):
+                nci.validate_wavefunction(wfn)
+            grid = None if saved is None else nci.from_results(saved)
+        except (OSError, WfnError, MemoryError) as exc:
             QMessageBox.critical(
-                self, "NCI Analyzer", f"Could not read wavefunction:\n{exc}"
+                self,
+                "NCI Analyzer",
+                f"Could not read {kind}:\n{exc}",
             )
             return False
+        reload = reload or saved is not None
         if reload and same_geometry(build_molecule(wfn), self.context.current_molecule):
             # Same nuclei: keep the document (2D drawing, project path) open.
             expected = self.context.current_molecule
@@ -534,7 +596,8 @@ class NciDialog(QDialog):
         self.grid = None
         self._grid_margin = None
         self._grid_file_stamp = None
-        self.calc_button.setEnabled(True)
+        self.results_for = None
+        self.calc_button.setEnabled(has_orbitals(wfn))
         self.scatter_button.setEnabled(False)
         self.cube_button.setEnabled(False)
         core_e = wfn.all_electrons - wfn.electrons
@@ -542,7 +605,9 @@ class NciDialog(QDialog):
             e_text = f"{wfn.all_electrons:g} electrons ({core_e:g} core)"
         else:
             e_text = f"{wfn.all_electrons:g} electrons"
-        missing = wfn.missing_cores()
+        if not has_orbitals(wfn):
+            e_text = "cube files"
+        missing = wfn.missing_cores() if has_orbitals(wfn) else []
         if missing:
             names = _format_missing_cores(wfn, missing)
             self.file_label.setText(
@@ -566,7 +631,23 @@ class NciDialog(QDialog):
             text = "Press Calculate NCI Grid to compute RDG and sign(λ₂)ρ."
         self._ready_status = text + self._electron_note
         self.status.setText(self._ready_status)
+        if grid is not None:
+            self._show_saved(saved, grid)
         return True
+
+    def _show_saved(self, saved, grid):
+        """Show the *grid* of a result or cube file with the settings saved with it."""
+        self._take_options(saved.options())
+        margin = saved.data.get("margin")
+        self._grid_margin = margin if isinstance(margin, (int, float)) else None
+        self._grid_file_stamp = self._file_stamp
+        # The host may still show the wavefunction file; the results belong to it.
+        self.results_for = self._host_file = self.context.get_current_file()
+        if has_orbitals(self.wfn):
+            tag = f", calculated with v{saved.version}"
+        else:
+            tag, self._electron_note = " (cube files)", CUBE_NOTE
+        self._apply_grid(grid, tag=tag, mark_modified=False)
 
     def _start_history(self, new_document):
         """Make the molecule the first undo state, so that Undo does not empty the host.
@@ -757,7 +838,7 @@ class NciDialog(QDialog):
         nx, ny, nz = grid.shape
         self._grid_status = (
             f"Done{tag}: {nx} × {ny} × {nz} grid ({grid.n_points:,} points, "
-            f"spacing {grid.spacing:.2f} bohr)."
+            f"spacing {spacing_text(grid.spacing)} bohr)."
             f"{self._core_note(grid)}{self._electron_note}"
         )
         self.draw()
@@ -813,7 +894,7 @@ class NciDialog(QDialog):
         worker.deleteLater()
         self.progress.setVisible(False)
         self.open_button.setEnabled(True)
-        self.calc_button.setEnabled(self.wfn is not None)
+        self.calc_button.setEnabled(has_orbitals(self.wfn))
         self.cancel_button.setEnabled(False)
 
     def _cancel_calculation(self):
@@ -824,7 +905,7 @@ class NciDialog(QDialog):
         if self.grid is not None:
             text += (
                 f" Still showing the previous grid "
-                f"(spacing {self.grid.spacing:.2f} bohr)."
+                f"(spacing {spacing_text(self.grid.spacing)} bohr)."
             )
         self.status.setText(text)
 
@@ -853,7 +934,7 @@ class NciDialog(QDialog):
                     _release()
             self.progress.setVisible(False)
             self.open_button.setEnabled(True)
-            self.calc_button.setEnabled(self.wfn is not None)
+            self.calc_button.setEnabled(has_orbitals(self.wfn))
             self.cancel_button.setEnabled(False)
 
     def clear_overlay(self):
@@ -985,6 +1066,8 @@ class NciDialog(QDialog):
     def state_for_project(self):
         if not self.isVisible() or not self.path or self._other or not self.is_shown():
             return {}
+        if not has_orbitals(self.wfn):  # two cube files do not fit into an entry
+            return {}
         boxes = {
             "grid_spacing": self.spacing_spin.value(),
             "grid_margin": self.margin_spin.value(),
@@ -1004,6 +1087,14 @@ class NciDialog(QDialog):
         if not self.load_file(path, expected=expected):
             return False
         if isinstance(options, dict):
+            self._take_options(options)
+            if self.grid is not None:
+                self.draw()
+        return True
+
+    def _take_options(self, options):
+        """Use the settings of a project or result file, but not as new defaults."""
+        if options:
             self.settings = settings.sanitize({**self.settings, **options})
             spin_bindings = (
                 (self.spacing_spin, "grid_spacing"),
@@ -1039,7 +1130,6 @@ class NciDialog(QDialog):
             finally:
                 for widget in widgets:
                     widget.blockSignals(False)
-        return True
 
     def reject(self):
         if self._closing:
