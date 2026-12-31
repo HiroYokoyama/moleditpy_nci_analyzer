@@ -10,14 +10,12 @@ Reference:
 from __future__ import annotations
 
 import math
-import os
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 
 import numpy as np
 
 from . import PLUGIN_VERSION
-from .wavefunction import _ELEMENTS, BOHR_TO_ANGSTROM, WfnError
+from .wavefunction import _ELEMENTS, BOHR_TO_ANGSTROM, WfnError, evaluate_blocks
 
 _SYMBOL_TO_Z = {sym: z for z, sym in enumerate(_ELEMENTS) if sym}
 _SYMBOL_TO_Z.update({"D": 1, "T": 1})
@@ -34,7 +32,6 @@ _MIN_OCCUPATION = -0.5
 #: A lower occupation than this one gets a note; it is still used unchanged.
 _UNUSUAL_OCCUPATION = -0.1
 _CHUNK = 4096
-_THREADS = min(4, max(1, os.cpu_count() or 1))
 #: Upper bound on grid points. The grid retains three float64 arrays
 #: (rho, rdg, sign_lambda2_rho) = 24 bytes/point, so 32M points retain
 #: ~768 MB. Drawing adds a masked copy (8 bytes/point) and PyVista
@@ -148,6 +145,25 @@ class NciGrid:
         return int(self.rho.size)
 
 
+def _fields(rho, grad, hessian):
+    """(rho, rdg, sign_lambda2_rho) from the derivatives of the density."""
+    grad_norm = np.linalg.norm(grad, axis=1)
+    valid = rho > _MIN_RHO
+    rdg = np.full(len(rho), RDG_MASK_VALUE, dtype=float)
+    sl2 = np.zeros(len(rho), dtype=float)
+    if valid.any():
+        r_val = rho[valid]
+        rdg[valid] = np.minimum(
+            RDG_FACTOR * grad_norm[valid] / (r_val ** (4.0 / 3.0)),
+            RDG_MASK_VALUE,
+        )
+        eigvals = np.linalg.eigvalsh(hessian[valid])
+        lam2 = eigvals[:, 1]
+        sign = np.where(lam2 < 0.0, -1.0, np.where(lam2 > 0.0, 1.0, 0.0))
+        sl2[valid] = sign * r_val
+    return rho, rdg, sl2
+
+
 def evaluate_points(wfn, points, chunk=_CHUNK, cancelled=None):
     """Return (rho, rdg, sign_lambda2_rho) at *points* (bohr, shape (N, 3)).
 
@@ -166,24 +182,9 @@ def evaluate_points(wfn, points, chunk=_CHUNK, cancelled=None):
         if cancelled is not None and cancelled():
             return None
         end = min(start + chunk, n)
-        rho, grad, hessian, _ = wfn.derivatives(pts[start:end])
-        grad_norm = np.linalg.norm(grad, axis=1)
-        valid = rho > _MIN_RHO
-        rdg = np.full(len(rho), RDG_MASK_VALUE, dtype=float)
-        sl2 = np.zeros(len(rho), dtype=float)
-        if valid.any():
-            r_val = rho[valid]
-            rdg[valid] = np.minimum(
-                RDG_FACTOR * grad_norm[valid] / (r_val ** (4.0 / 3.0)),
-                RDG_MASK_VALUE,
-            )
-            eigvals = np.linalg.eigvalsh(hessian[valid])
-            lam2 = eigvals[:, 1]
-            sign = np.where(lam2 < 0.0, -1.0, np.where(lam2 > 0.0, 1.0, 0.0))
-            sl2[valid] = sign * r_val
-        rho_out[start:end] = rho
-        rdg_out[start:end] = rdg
-        sl2_out[start:end] = sl2
+        rho_out[start:end], rdg_out[start:end], sl2_out[start:end] = _fields(
+            *wfn.derivatives(pts[start:end])[:3]
+        )
     return rho_out, rdg_out, sl2_out
 
 
@@ -216,68 +217,23 @@ def compute_grid(wfn, spacing=0.20, margin=3.0, progress=None, cancelled=None):
             f"Grid would hold {nx * ny * nz:,} points; increase the spacing "
             f"or reduce the margin (limit {MAX_GRID_POINTS:,})."
         )
-    yy, zz = np.meshgrid(ys, zs, indexing="ij")
-    yz = np.column_stack([yy.ravel(), zz.ravel()])
-    del yy, zz
-    plane_n = len(yz)
+    shape = (nx, ny, nz)
+    rho_grid, rdg_grid, sl2_grid = (np.empty(shape, dtype=float) for _ in range(3))
 
-    def eval_slab(ix):
-        if cancelled is not None and cancelled():
-            return None
-        rho = np.empty(plane_n, dtype=float)
-        rdg = np.empty(plane_n, dtype=float)
-        sl2 = np.empty(plane_n, dtype=float)
-        for start in range(0, plane_n, _CHUNK):
-            end = min(start + _CHUNK, plane_n)
-            pts = np.empty((end - start, 3), dtype=float)
-            pts[:, 0] = xs[ix]
-            pts[:, 1:] = yz[start:end]
-            evaluated = evaluate_points(wfn, pts, cancelled=cancelled)
-            if evaluated is None:
-                return None
-            rho[start:end], rdg[start:end], sl2[start:end] = evaluated
-        return (
-            ix,
-            rho.reshape(ny, nz),
-            rdg.reshape(ny, nz),
-            sl2.reshape(ny, nz),
-        )
+    def eval_block(block):
+        axes = [axis[part] for axis, part in zip((xs, ys, zs), block)]
+        size = [len(axis) for axis in axes]
+        fields = _fields(*wfn.block_derivatives(*axes)[:3])
+        for grid, field in zip((rho_grid, rdg_grid, sl2_grid), fields):
+            grid[block] = field.reshape(size)
 
-    rho_grid = np.empty((nx, ny, nz), dtype=float)
-    rdg_grid = np.empty((nx, ny, nz), dtype=float)
-    sl2_grid = np.empty((nx, ny, nz), dtype=float)
-    if progress is not None:
-        progress("Evaluating NCI grid...", 0.0)
+    def report(fraction):
+        if progress is not None:
+            progress("Evaluating NCI grid...", fraction)
 
-    # Keep only a bounded number of slabs in flight so completed slab
-    # buffers cannot accumulate to a second copy of the whole grid.
-    done = 0
-    next_ix = 0
-    with ThreadPoolExecutor(max_workers=_THREADS) as pool:
-        pending = set()
-        while next_ix < nx or pending:
-            while next_ix < nx and len(pending) < _THREADS:
-                pending.add(pool.submit(eval_slab, next_ix))
-                next_ix += 1
-            if cancelled is not None and cancelled():
-                for fut in pending:
-                    fut.cancel()
-                return None
-            finished, pending = wait(pending, return_when=FIRST_COMPLETED)
-            for fut in finished:
-                res = fut.result()
-                if res is None:
-                    for other in pending:
-                        other.cancel()
-                    return None
-                ix, r_s, g_s, s_s = res
-                rho_grid[ix] = r_s
-                rdg_grid[ix] = g_s
-                sl2_grid[ix] = s_s
-                done += 1
-                if progress is not None:
-                    progress("Evaluating NCI grid...", done / nx)
-
+    report(0.0)
+    if not evaluate_blocks(shape, eval_block, report, cancelled):
+        return None
     origin = np.array([xs[0], ys[0], zs[0]], dtype=float)
     return NciGrid(
         origin=origin,

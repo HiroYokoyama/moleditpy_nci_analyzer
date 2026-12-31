@@ -7,7 +7,10 @@ Everything here is in atomic units.
 
 from __future__ import annotations
 
+import itertools
+import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
@@ -92,6 +95,12 @@ _ELEMENT_NAMES = {
 
 #: Exponents beyond this contribute less than 1e-17 and are not evaluated.
 _EXPONENT_CUTOFF = 40.0
+#: Orders of the derivatives in x, y, z: value, first and second derivatives.
+_DERIVATIVE_ORDERS = [
+    (0, 0, 0),
+    *[(1, 0, 0), (0, 1, 0), (0, 0, 1)],
+    *[(2, 0, 0), (0, 2, 0), (0, 0, 2), (1, 1, 0), (1, 0, 1), (0, 1, 1)],
+]
 #: Below this share of Z^3 the density at a nucleus lacks the 1s electrons.
 _CORE_SHARE = 0.05
 #: Nuclei at which missing_cores() evaluates the density together.
@@ -491,16 +500,72 @@ class Wavefunction:
                     + 4 * alpha**2 * monomial(2)
                 )
             factor.append(terms)
-        wanted = [(0, 0, 0)]
-        if order >= 1:
-            wanted += [(1, 0, 0), (0, 1, 0), (0, 0, 1)]
-        if order >= 2:
-            wanted += [(2, 0, 0), (0, 2, 0), (0, 0, 2), (1, 1, 0), (1, 0, 1), (0, 1, 1)]
         matrix = self.coefficients[:, used].T
         return [
             (gauss * factor[0][a] * factor[1][b] * factor[2][c]) @ matrix
-            for a, b, c in wanted
+            for a, b, c in _DERIVATIVE_ORDERS[: (1, 4, 10)[order]]
         ]
+
+    def block_orbitals(self, x, y, z, order):
+        """As _orbitals at the points of a small grid, x running slowest, z fastest.
+
+        A primitive is a product of one function of each axis, so the exponentials
+        are needed only along the axes. This is several times faster.
+        """
+        if self.before_chunk is not None:
+            self.before_chunk()
+        axes = [np.asarray(axis, dtype=float) for axis in (x, y, z)]
+        nearest = np.zeros(len(self.coords))
+        for axis, center in zip(axes, self.coords.T):
+            outside = np.maximum(axis.min() - center, center - axis.max())
+            nearest += np.maximum(outside, 0.0) ** 2
+        used = np.flatnonzero(self.exponents * nearest[self.centers] < _EXPONENT_CUTOFF)
+        alpha = self.exponents[used]
+        factor = []  # per axis: value and derivatives, shape (point, primitive)
+        for axis, center, power in zip(
+            axes, self.coords[self.centers[used]].T, self.powers[used].T
+        ):
+            delta = axis[:, None] - center
+            with np.errstate(over="ignore"):
+                exponent = np.minimum(alpha * delta**2, _UNDERFLOW_EXPONENT)
+            gauss = np.exp(-exponent)
+            table = [gauss]
+            for _ in range(power.max(initial=0) + order):
+                table.append(table[-1] * delta)
+            table = np.stack(table)
+            column = np.arange(len(used))
+
+            def monomial(shift, power=power, table=table, column=column):
+                return table[np.maximum(power + shift, 0), :, column].T
+
+            value = monomial(0)
+            terms = [value]
+            if order >= 1:
+                terms.append(power * monomial(-1) - 2 * alpha * monomial(1))
+            if order >= 2:
+                terms.append(
+                    power * (power - 1) * monomial(-2)
+                    - 2 * alpha * (2 * power + 1) * value
+                    + 4 * alpha**2 * monomial(2)
+                )
+            factor.append(terms)
+        matrix = self.coefficients[:, used].T
+        shape = (len(axes[0]) * len(axes[1]) * len(axes[2]), len(used))
+        planes, out = {}, []
+        for a, b, c in _DERIVATIVE_ORDERS[: (1, 4, 10)[order]]:
+            if (a, b) not in planes:
+                planes[a, b] = factor[0][a][:, None, None] * factor[1][b][:, None]
+            out.append((planes[a, b] * factor[2][c]).reshape(shape) @ matrix)
+        return out
+
+    def block_density(self, x, y, z):
+        """Electron density at the points of a small grid, as from density()."""
+        phi = self.block_orbitals(x, y, z, 0)[0]
+        return (phi**2) @ self.occupations + self._core(block_points(x, y, z))[0]
+
+    def block_derivatives(self, x, y, z):
+        """As derivatives() at the points of a small grid."""
+        return self._combine(self.block_orbitals(x, y, z, 2), block_points(x, y, z))
 
     def _chunks(self, points):
         points = np.asarray(points, dtype=float).reshape(-1, 3)
@@ -665,28 +730,29 @@ class Wavefunction:
             return np.zeros(0), np.zeros((0, 3))
         return np.concatenate(rho), np.concatenate(grad)
 
+    def _combine(self, orbitals, points):
+        """The results of derivatives() from the orbitals at *points*."""
+        occ = self.occupations
+        phi, first, second = orbitals[0], orbitals[1:4], orbitals[4:]
+        weighted = phi * occ
+        hessian = np.empty((len(points), 3, 3))
+        for (i, j), dd in zip([(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)], second):
+            value = 2 * ((first[i] * occ * first[j]) + weighted * dd).sum(axis=1)
+            hessian[:, i, j] = hessian[:, j, i] = value
+        core = self._core(points)
+        return (
+            (weighted * phi).sum(axis=1) + core[0],
+            np.stack([2 * (weighted * d).sum(axis=1) for d in first], axis=1) + core[1],
+            hessian + core[2],
+            0.5 * sum((d * d) @ occ for d in first),
+        )
+
     def derivatives(self, points):
         """Density (N,), gradient (N, 3), Hessian (N, 3, 3) and kinetic energy G (N,)."""
         out = [[], [], [], []]
-        occ = self.occupations
         for part in self._chunks(points):
-            phi, *rest = self._orbitals(part, 2)
-            first, second = rest[:3], rest[3:]
-            weighted = phi * occ
-            hessian = np.empty((len(part), 3, 3))
-            for (i, j), dd in zip(
-                [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)], second
-            ):
-                value = 2 * ((first[i] * occ * first[j]) + weighted * dd).sum(axis=1)
-                hessian[:, i, j] = hessian[:, j, i] = value
-            core = self._core(part)
-            out[0].append((weighted * phi).sum(axis=1) + core[0])
-            out[1].append(
-                np.stack([2 * (weighted * d).sum(axis=1) for d in first], axis=1)
-                + core[1]
-            )
-            out[2].append(hessian + core[2])
-            out[3].append(0.5 * sum((d * d) @ occ for d in first))
+            for slot, arr in zip(out, self._combine(self._orbitals(part, 2), part)):
+                slot.append(arr)
         if not out[0]:
             return (
                 np.zeros(0),
@@ -695,6 +761,56 @@ class Wavefunction:
                 np.zeros(0),
             )
         return tuple(np.concatenate(part) for part in out)
+
+
+def block_points(x, y, z):
+    """The points of a grid with these axes, shape (N, 3), z running fastest."""
+    return np.stack(np.meshgrid(x, y, z, indexing="ij"), axis=-1).reshape(-1, 3)
+
+
+def grid_blocks(shape, size=8):
+    """Slices that divide a grid of *shape* into cubes of up to *size* points a side.
+
+    The points of a cube are close together, so most primitives are negligible there.
+    """
+    starts = [range(0, n, size) for n in shape]
+    return [
+        tuple(slice(k, min(k + size, n)) for k, n in zip(corner, shape))
+        for corner in itertools.product(*starts)
+    ]
+
+
+def evaluate_blocks(shape, job, progress=None, cancelled=None, workers=None):
+    """Call *job* with the slices of each block of a grid of *shape*, in threads.
+
+    *progress* receives the finished fraction. Returns False if *cancelled* returned
+    True or a job returned False, and True otherwise.
+    """
+
+    def run(column):
+        for block in grid_blocks(shape[2:]):
+            if cancelled is not None and cancelled():
+                return False
+            if job((*column, *block)) is False:
+                return False
+        return True
+
+    columns = grid_blocks(shape[:2])
+    # More threads than four gain nothing: the memory is the limit.
+    pool = ThreadPoolExecutor(workers or min(4, os.cpu_count() or 1))
+    completed = False
+    try:
+        futures = [pool.submit(run, column) for column in columns]
+        for done, future in enumerate(futures, 1):
+            if not future.result() or (cancelled is not None and cancelled()):
+                return False
+            if progress is not None:
+                progress(done / len(columns))
+        completed = True
+        return True
+    finally:
+        # A cancelled calculation does not wait for the blocks that are running.
+        pool.shutdown(wait=completed, cancel_futures=not completed)
 
 
 def parse_wfn(text):
