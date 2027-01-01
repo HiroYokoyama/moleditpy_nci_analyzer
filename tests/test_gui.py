@@ -1639,3 +1639,68 @@ def test_soft_shading_is_not_stored(context, qapp, tmp_path, monkeypatch):
     assert not list(tmp_path.glob("settings.json")) or "soft" not in (
         tmp_path / "settings.json"
     ).read_text(encoding="utf-8")
+
+
+def test_color_bar_can_be_switched_off(context, qapp, tmp_path, monkeypatch):
+    plotter = context.plotter = MaterialPlotter()
+    shown = []
+    add_mesh = plotter.add_mesh
+
+    def recorded(mesh, name, show_scalar_bar=None, **kwargs):
+        shown.append(show_scalar_bar)
+        add_mesh(mesh, name, show_scalar_bar=show_scalar_bar, **kwargs)
+
+    plotter.add_mesh = recorded
+    window = _window_with_grid(context, qapp, WATER)
+    assert window.bar_check.isChecked() and set(shown) == {True}
+    window.soft_check.setChecked(True)
+    project = context.save()
+    shown.clear()
+    window.bar_check.setChecked(False)
+    assert shown == [False]
+    window.opacity_spin.setValue(0.5)
+    assert shown == [False, False]
+    window.opacity_spin.setValue(0.85)
+    assert all(_material(actor) == SOFT_MATERIAL for actor in _surfaces(context))
+    assert context.save() == project
+    path = _saved(window, monkeypatch, tmp_path / "saved.npz")
+    shown.clear()
+    assert window.load_file(path)
+    assert not window.bar_check.isChecked() and set(shown) == {False}
+    shown.clear()
+    window.bar_check.setChecked(True)
+    assert shown == [True]
+    window.bar_check.setChecked(False)
+    window.close()
+
+    shown.clear()
+    window = _window_with_grid(context, qapp, WATER)
+    assert window.bar_check.isChecked() and set(shown) == {True}
+    window.close()
+
+
+def test_color_bar_is_at_the_bottom_right_and_goes_with_the_surface(context, qapp):
+    """PyVista removes a bar by itself only if it chose the place."""
+    plotter = context.plotter = MaterialPlotter()
+    bars = {}
+    add_mesh = plotter.add_mesh
+
+    def recorded(mesh, name, show_scalar_bar=None, scalar_bar_args=None, **kwargs):
+        if show_scalar_bar and scalar_bar_args:
+            bars[scalar_bar_args["title"]] = scalar_bar_args
+        add_mesh(mesh, name, **kwargs)
+
+    def remove_scalar_bar(title, render=True):
+        del bars[title]
+
+    plotter.add_mesh, plotter.remove_scalar_bar = recorded, remove_scalar_bar
+    window = _window_with_grid(context, qapp, WATER)
+    (bar,) = bars.values()
+    assert bar["position_x"] + bar["width"] == pytest.approx(0.95)
+    assert bar["position_y"] < 0.1 and not bar["vertical"]
+    window.bar_check.setChecked(False)
+    assert not bars
+    window.bar_check.setChecked(True)
+    assert len(bars) == 1
+    window.close()
+    assert not bars

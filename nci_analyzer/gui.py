@@ -44,6 +44,18 @@ from .wavefunction import BOHR_TO_ANGSTROM, WfnError, read_wfn
 _LOG = logging.getLogger(__name__)
 _RESULTS = "NCI Analyzer"
 _OVERLAY = "nci_surface"
+#: PyVista shares one bar between equal titles: the IGMH and NCI Analyzers differ in the
+#: space at the end. The line break keeps the title above the numbers.
+_BAR_TITLE = "sign_lambda2_rho\n "
+#: At the bottom right of the 3D view, alike in all analyzers.
+COLOR_BAR = {
+    "title": _BAR_TITLE,
+    "vertical": False,
+    "width": 0.45,
+    "height": 0.08,
+    "position_x": 0.5,
+    "position_y": 0.03,
+}
 _SAME_ATOM = 0.01  # Angstrom
 _SURFACE_KEYS = frozenset(
     {
@@ -81,6 +93,15 @@ def _file_stamp(path):
     except OSError:
         return None
     return (os.path.abspath(path), stat.st_mtime_ns, stat.st_size)
+
+
+def _remove_overlay(plotter):
+    """Remove the surface and its color bar, which PyVista leaves where it was placed."""
+    plotter.remove_actor(_OVERLAY, render=False)
+    try:
+        plotter.remove_scalar_bar(_BAR_TITLE, render=False)
+    except (AttributeError, KeyError, IndexError, StopIteration):
+        _LOG.debug("No color bar to remove")
 
 
 def discard(window):
@@ -339,7 +360,17 @@ class NciDialog(QDialog):
         self.show_check.toggled.connect(
             lambda on: self.change_settings({"show_surface": on})
         )
-        surf_form.addRow(self.show_check)
+        self.bar_check = QCheckBox("Show color bar")
+        self.bar_check.setChecked(True)
+        self.bar_check.setToolTip(
+            "Not saved: on again when the window is opened again."
+        )
+        self.bar_check.toggled.connect(lambda _on: self.draw())
+        show_row = QHBoxLayout()
+        show_row.addWidget(self.show_check)
+        show_row.addWidget(self.bar_check)
+        show_row.addStretch(1)
+        surf_form.addRow(show_row)
 
         self.iso_spin = QDoubleSpinBox()
         self.iso_spin.setRange(0.05, 2.0)
@@ -946,7 +977,7 @@ class NciDialog(QDialog):
         plotter = self.context.plotter
         if plotter is not None:
             try:
-                plotter.remove_actor(_OVERLAY, render=False)
+                _remove_overlay(plotter)
                 plotter.render()
             except RuntimeError:
                 pass
@@ -958,7 +989,7 @@ class NciDialog(QDialog):
         self._actor = None
         status = self._grid_status or self._ready_status
         try:
-            plotter.remove_actor(_OVERLAY, render=False)
+            _remove_overlay(plotter)
             hidden = self._hidden_reason()
             if hidden or self.grid is None or not self.settings["show_surface"]:
                 plotter.render()
@@ -978,7 +1009,8 @@ class NciDialog(QDialog):
                     cmap=settings.colormap(self.settings["colormap"]),
                     clim=[self.settings["color_min"], self.settings["color_max"]],
                     opacity=self.settings["opacity"],
-                    show_scalar_bar=True,
+                    show_scalar_bar=self.bar_check.isChecked(),
+                    scalar_bar_args=COLOR_BAR,
                     reset_camera=False,
                     render=False,
                 )
@@ -997,7 +1029,7 @@ class NciDialog(QDialog):
             _LOG.exception("Could not draw NCI isosurface")
             self._actor = None
             try:
-                plotter.remove_actor(_OVERLAY, render=False)
+                _remove_overlay(plotter)
             except (RuntimeError, ValueError, KeyError, AttributeError):
                 _LOG.debug("Could not remove NCI overlay actor after draw failure")
             self.status.setText(f"Could not draw isosurface: {exc}")
