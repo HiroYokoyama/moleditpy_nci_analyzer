@@ -1495,3 +1495,212 @@ def test_exported_cubes_give_the_same_surface(context, qapp, tmp_path, monkeypat
     window.results_button.cube_action.trigger()
     assert "must hold RDG" in shown[0] and window.path == saved
     window.close()
+
+
+OWN_MATERIAL = {"ambient": 0.1, "diffuse": 0.9, "specular": 0.2}
+SOFT_MATERIAL = {"ambient": 0.65, "diffuse": 0.25, "specular": 0.0}
+
+
+class MaterialPlotter(FakePlotter):
+    """Gives each actor a real material, and remembers the actors it removed."""
+
+    def __init__(self):
+        super().__init__()
+        self.removed = []
+
+    @staticmethod
+    def actor():
+        actor = pv.Actor()
+        for key, value in OWN_MATERIAL.items():
+            setattr(actor.prop, key, value)
+        return actor
+
+    def add_mesh(self, mesh, name, **kwargs):
+        assert not set(kwargs) & set(OWN_MATERIAL)
+        super().add_mesh(mesh, name, **kwargs)
+        self.actors[name] = self.actor()
+
+    def remove_actor(self, name, render=True):
+        if name in self.actors:
+            self.removed.append(self.actors[name])
+        super().remove_actor(name, render=render)
+
+
+def _material(actor):
+    return {key: getattr(actor.prop, key) for key in OWN_MATERIAL}
+
+
+def _surfaces(context):
+    shown = [context.plotter.actors[name] for name in ("nci_surface",)]
+    assert _material(context.plotter.actors["atoms"]) == _material(pv.Actor())
+    return shown
+
+
+def test_soft_shading_changes_only_the_surface_and_survives_a_redraw(context, qapp):
+    context.plotter = MaterialPlotter()
+    window = _window_with_grid(context, qapp, WATER)
+    assert window.soft_check.text() == "Soft shading"
+    assert not window.soft_check.isChecked()
+    first = _surfaces(context)
+    assert all(_material(actor) == OWN_MATERIAL for actor in first)
+
+    for _ in range(2):  # applied to the surface that is shown, without drawing it anew
+        window.soft_check.setChecked(True)
+        assert all(a is b for a, b in zip(_surfaces(context), first))
+        assert all(_material(actor) == SOFT_MATERIAL for actor in first)
+        window.soft_check.setChecked(False)
+        assert all(a is b for a, b in zip(_surfaces(context), first))
+        assert all(_material(actor) == OWN_MATERIAL for actor in first)
+
+    window.soft_check.setChecked(True)
+    window.opacity_spin.setValue(0.5)
+    window.draw() if hasattr(window, "draw") else window._redraw()
+    again = _surfaces(context)
+    assert all(a is not b for a, b in zip(again, first))
+    assert all(_material(actor) == SOFT_MATERIAL for actor in again)
+    window.soft_check.setChecked(
+        False
+    )  # also right for a surface drawn while it was on
+    assert all(_material(actor) == OWN_MATERIAL for actor in _surfaces(context))
+    window.close()
+
+
+def test_soft_shading_values_can_be_changed(context, qapp):
+    context.plotter = MaterialPlotter()
+    window = _window_with_grid(context, qapp, WATER)
+    check = window.soft_check
+    values = {key: spin.value() for key, spin in check.spins.items()}
+    assert values == SOFT_MATERIAL
+    assert not any(spin.isEnabled() for spin in check.spins.values())
+    first = _surfaces(context)
+    check.setChecked(True)
+    assert all(spin.isEnabled() for spin in check.spins.values())
+    chosen = {"ambient": 0.4, "diffuse": 0.5, "specular": 0.3}
+    for key, value in chosen.items():
+        check.spins[key].setValue(value)
+    assert all(a is b for a, b in zip(_surfaces(context), first))
+    assert all(_material(actor) == chosen for actor in first)
+    window.opacity_spin.setValue(0.5)
+    assert all(_material(actor) == chosen for actor in _surfaces(context))
+    check.setChecked(False)
+    assert not any(spin.isEnabled() for spin in check.spins.values())
+    assert all(_material(actor) == OWN_MATERIAL for actor in _surfaces(context))
+    check.setChecked(True)  # the values stay until the window is closed
+    assert all(_material(actor) == chosen for actor in _surfaces(context))
+    window.close()
+    assert {key: spin.value() for key, spin in check.spins.items()} == SOFT_MATERIAL
+    window = _window_with_grid(context, qapp, WATER)
+    values = {key: spin.value() for key, spin in window.soft_check.spins.items()}
+    assert values == SOFT_MATERIAL
+    window.close()
+
+
+@pytest.mark.parametrize("leave", ["close", "reject", "new document"])
+def test_soft_shading_ends_with_the_window(context, qapp, leave):
+    context.plotter = MaterialPlotter()
+    window = _window_with_grid(context, qapp, WATER)
+    window.soft_check.setChecked(True)
+    shown = _surfaces(context)
+    context.plotter.removed.clear()
+    if leave == "new document":
+        for reset in context.resets:
+            reset()
+    else:
+        getattr(window, leave)()
+    assert not window.isVisible() and not window.soft_check.isChecked()
+    assert set(shown) <= set(context.plotter.removed)
+    assert all(_material(actor) == OWN_MATERIAL for actor in shown)
+    assert list(context.plotter.actors) == ["atoms"]
+    assert _material(context.plotter.actors["atoms"]) == _material(pv.Actor())
+
+    window = _window_with_grid(context, qapp, WATER)
+    assert not window.soft_check.isChecked()
+    assert all(_material(actor) == OWN_MATERIAL for actor in _surfaces(context))
+    window.close()
+
+
+def test_soft_shading_is_not_stored(context, qapp, tmp_path, monkeypatch):
+    context.plotter = MaterialPlotter()
+    window = _window_with_grid(context, qapp, WATER)
+    project, modified = context.save(), context.modified
+    plain = _saved(window, monkeypatch, tmp_path / "plain.npz")
+    window.soft_check.setChecked(True)
+    assert context.save() == project and context.modified == modified
+    assert not any("soft" in key for key in window.settings)
+    path = _saved(window, monkeypatch, tmp_path / "soft.npz")
+    with np.load(plain) as one, np.load(path) as other:
+        assert set(one.files) == set(other.files)
+        assert all(np.array_equal(one[key], other[key]) for key in one.files)
+
+    assert window.load_file(path)  # the option stays as it is
+    assert window.soft_check.isChecked()
+    assert all(_material(actor) == SOFT_MATERIAL for actor in _surfaces(context))
+    window.close()
+    assert not list(tmp_path.glob("settings.json")) or "soft" not in (
+        tmp_path / "settings.json"
+    ).read_text(encoding="utf-8")
+
+
+def test_color_bar_can_be_switched_off(context, qapp, tmp_path, monkeypatch):
+    plotter = context.plotter = MaterialPlotter()
+    shown = []
+    add_mesh = plotter.add_mesh
+
+    def recorded(mesh, name, show_scalar_bar=None, **kwargs):
+        shown.append(show_scalar_bar)
+        add_mesh(mesh, name, show_scalar_bar=show_scalar_bar, **kwargs)
+
+    plotter.add_mesh = recorded
+    window = _window_with_grid(context, qapp, WATER)
+    assert window.bar_check.isChecked() and set(shown) == {True}
+    window.soft_check.setChecked(True)
+    project = context.save()
+    shown.clear()
+    window.bar_check.setChecked(False)
+    assert shown == [False]
+    window.opacity_spin.setValue(0.5)
+    assert shown == [False, False]
+    window.opacity_spin.setValue(0.85)
+    assert all(_material(actor) == SOFT_MATERIAL for actor in _surfaces(context))
+    assert context.save() == project
+    path = _saved(window, monkeypatch, tmp_path / "saved.npz")
+    shown.clear()
+    assert window.load_file(path)
+    assert not window.bar_check.isChecked() and set(shown) == {False}
+    shown.clear()
+    window.bar_check.setChecked(True)
+    assert shown == [True]
+    window.bar_check.setChecked(False)
+    window.close()
+
+    shown.clear()
+    window = _window_with_grid(context, qapp, WATER)
+    assert window.bar_check.isChecked() and set(shown) == {True}
+    window.close()
+
+
+def test_color_bar_is_at_the_bottom_right_and_goes_with_the_surface(context, qapp):
+    """PyVista removes a bar by itself only if it chose the place."""
+    plotter = context.plotter = MaterialPlotter()
+    bars = {}
+    add_mesh = plotter.add_mesh
+
+    def recorded(mesh, name, show_scalar_bar=None, scalar_bar_args=None, **kwargs):
+        if show_scalar_bar and scalar_bar_args:
+            bars[scalar_bar_args["title"]] = scalar_bar_args
+        add_mesh(mesh, name, **kwargs)
+
+    def remove_scalar_bar(title, render=True):
+        del bars[title]
+
+    plotter.add_mesh, plotter.remove_scalar_bar = recorded, remove_scalar_bar
+    window = _window_with_grid(context, qapp, WATER)
+    (bar,) = bars.values()
+    assert bar["position_x"] + bar["width"] == pytest.approx(0.95)
+    assert bar["position_y"] < 0.1 and not bar["vertical"]
+    window.bar_check.setChecked(False)
+    assert not bars
+    window.bar_check.setChecked(True)
+    assert len(bars) == 1
+    window.close()
+    assert not bars
