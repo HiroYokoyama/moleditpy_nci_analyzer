@@ -38,6 +38,7 @@ from .results import (
 )
 from .results_button import ResultsButton
 from .scatter_window import ScatterWindow
+from .soft_shading import SoftShadingCheck
 from .wavefunction import BOHR_TO_ANGSTROM, WfnError, read_wfn
 
 _LOG = logging.getLogger(__name__)
@@ -398,6 +399,9 @@ class NciDialog(QDialog):
             lambda v: self.change_settings({"opacity": v})
         )
         surf_form.addRow("Opacity:", self.opacity_spin)
+
+        self.soft_check = SoftShadingCheck(self.context, (_OVERLAY,))
+        surf_form.addRow(self.soft_check.row)
 
         self.smooth_check = QCheckBox("Smooth isosurface")
         self.smooth_check.setChecked(self.settings["smooth"])
@@ -979,6 +983,7 @@ class NciDialog(QDialog):
                     render=False,
                 )
                 self._actor = plotter.actors.get(_OVERLAY)
+                self.soft_check.apply()
             else:
                 status += (
                     f" No RDG = {self.settings['isovalue']:.2f} surface where ρ is up "
@@ -1143,6 +1148,7 @@ class NciDialog(QDialog):
             self._stop_worker()
             self.close_scatter()
             self.timer.stop()
+            self.soft_check.reset()
             self.clear_overlay()
             # A closed window is not used again: free its memory.
             self.wfn = self.grid = self._molecule = None
